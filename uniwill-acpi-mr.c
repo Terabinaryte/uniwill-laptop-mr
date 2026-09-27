@@ -3945,12 +3945,19 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
        * `ECRW 0x7CC 0x00` 之后读到 0x00 —— 主机【能】写进去；但再读变回
          0x01，bit0 被固件重算回 1（bit7 未观测到自动恢复）。所以是"EC 会
          周期性重算"，不是"写不进去"。
-       * bit1/2/4/5（TC1C/TC2C/TC1P/TC2P）在 65W 适配器插任一 Type-C 口时
-         都【没有】置位 —— 该位语义未证实。
+       * bit4/bit5（TC1P/TC2P）= 【该口被接受为系统电源】。实测：65W 适配器
+         插上不置位；100W 置位；把 65W 重插一次仍不置位（据此排除"插入
+         事件"解释）→ 是 EC 的功率门限（在 65~100W 之间），与 PD 合同无关。
+         注意与 UCSI 分层：同一时刻 UCSI（ucsi-source-psy-USBC000:00N）
+         显示该口 online=1 / Charging / 20V×3.25A=65W，即"PD 协商成功"
+         与"EC 接受为电源"是两件事，EC 这一层 UCSI 不提供。
+       * bit1/bit2（TC1C/TC2C）疑似"该口正在充电"，【未验证】：测试期间
+         电池一直是 Full，没有可充工况。
        * 真正的 USB-C 功率面是两个只读字节：
          0x7CD = 口1 输入功率(瓦)，0x7CE = 口2 输入功率(瓦)。
-         实测插 65W 适配器 → 对应口读 0x41(=65)，换口后两字节互换；
-         另一口插 Type-C 耳机读 0（耳机不供电）。
+         实测：65W → 0x41(65)、100W → 0x64(100)，换口后两字节互换；
+         另一口插 Type-C 耳机读 0（耳机不供电）。UCSI 也报同样的瓦数，
+         所以瓦数不必由驱动再暴露。
        * 厂商 GCU 对 0x7CC/0x7CD/0x7CE 只有 Read（GetTypeCsatusFromEC /
          GetRoundSocketStatusFromEC / GetPowerFromTypeC），方法表里没有任何
          SetTypeC*Priority。上游自己的注释也写明 "2 -> 3:
