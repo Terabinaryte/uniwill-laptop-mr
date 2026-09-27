@@ -46,8 +46,8 @@ sudo modprobe uniwill-laptop-mr        # DMI entry matches this machine now
 # if your machine is not in the table yet: sudo modprobe uniwill-laptop-mr force=1
 ```
 
-Needs a recent kernel (>= 6.10) with headers installed; build out-of-tree with the
-standalone Makefile (this repo).
+Needs a recent kernel (>= 7.2, matching the upstream this fork now tracks) with headers
+installed; build out-of-tree with the standalone Makefile (this repo).
 
 ## MR fork features: performance mode (EC 0x751)
 
