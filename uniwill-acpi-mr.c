@@ -383,6 +383,8 @@
 /* MR fork: platform profile (performance mode) + silent turbo sub-mode */
 #define UNIWILL_FEATURE_PLATFORM_PROFILE	BIT(7)
 #define UNIWILL_FEATURE_SILENT_TURBO		BIT(8)
+/* MR fork: fan-boost overlay (0x751 bit6) */
+#define UNIWILL_FEATURE_FAN_BOOST		BIT(9)
 
 struct uniwill_data {
 	struct device *dev;
@@ -1475,6 +1477,53 @@ static ssize_t silent_boost_store(struct device *dev, struct device_attribute *a
 }
 static DEVICE_ATTR_RW(silent_boost);
 
+/* MR fork: fan boost overlay (EC 0x751 bit6).
+ *
+ * 0x751 is the fan mode byte (bit4 = turbo, bit5 = high, bit6 = boost,
+ * bit7 = user). Boost is an overlay orthogonal to the profile: the driver
+ * already preserves it across profile switches, and this switch must not
+ * disturb the mode bits. The OEM service toggles it with a read-modify-write
+ * (SetFanBoost: b = status ? (b | 0x40) : (b & ~0x40)), which is what we do
+ * here - idempotent, unlike the EC's 0x767 bit2 trigger, which flips the bit
+ * and self-clears.
+ *
+ * NB: writing the byte wholesale (e.g. echoing 0x40 through a raw tool) clears
+ * turbo/user and silently drops the machine out of its profile;
+ * regmap_update_bits keeps them. */
+static ssize_t fan_boost_show(struct device *dev, struct device_attribute *attr,
+			      char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, &value);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%d\n", !!(value & FAN_MODE_BOOST));
+}
+
+static ssize_t fan_boost_store(struct device *dev, struct device_attribute *attr,
+			       const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_update_bits(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, FAN_MODE_BOOST,
+				 enable ? FAN_MODE_BOOST : 0);
+	if (ret < 0)
+		return ret;
+
+	return count;
+}
+static DEVICE_ATTR_RW(fan_boost);
+
 /* MR fork: power-limit primitives (measured 2026-08, REPORT 4.6.1).
  * 0x783/0x784/0x785 hold SPL/SPPT/FPPT in watts, no conversion. */
 static ssize_t power_limits_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -1923,6 +1972,7 @@ static struct attribute *uniwill_attrs[] = {
 	&dev_attr_ctgp_offset.attr,
 	/* MR fork: performance mode sub-options */
 	&dev_attr_silent_boost.attr,
+	&dev_attr_fan_boost.attr,
 	&dev_attr_power_limits.attr,
 	&dev_attr_tcc_offset.attr,
 	&dev_attr_fan_sensitivity.attr,
@@ -1970,6 +2020,11 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 
 	if (attr == &dev_attr_silent_boost.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_SILENT_TURBO))
+			return attr->mode;
+	}
+
+	if (attr == &dev_attr_fan_boost.attr) {
+		if (uniwill_device_supports(data, UNIWILL_FEATURE_FAN_BOOST))
 			return attr->mode;
 	}
 
@@ -2797,10 +2852,13 @@ static struct uniwill_device_descriptor empty_descriptor __initdata = {};
    禁用请走桌面机制（GNOME send-events / xinput，详见 README）。 */
 static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 	/* FN lock (0x74E bit4) and Win-key/super-key lock (0x768/0x767) are
-	 * verified working on this machine (REPORT 4.9, 2026-08), enable them. */
+	 * verified working on this machine (REPORT 4.9, 2026-08), enable them.
+	 * Fan boost (0x751 bit6) is offered by the OEM service on this machine
+	 * as well; the switch only read-modify-writes that one bit. */
 	.features = UNIWILL_FEATURE_HWMON | UNIWILL_FEATURE_BATTERY |
 		    UNIWILL_FEATURE_PLATFORM_PROFILE | UNIWILL_FEATURE_SILENT_TURBO |
-		    UNIWILL_FEATURE_FN_LOCK_TOGGLE | UNIWILL_FEATURE_SUPER_KEY_TOGGLE,
+		    UNIWILL_FEATURE_FN_LOCK_TOGGLE | UNIWILL_FEATURE_SUPER_KEY_TOGGLE |
+		    UNIWILL_FEATURE_FAN_BOOST,
 };
 
 static const struct dmi_system_id uniwill_dmi_table[] __initconst = {

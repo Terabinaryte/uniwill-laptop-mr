@@ -128,6 +128,7 @@ fork follows.
 | attribute | register / bit | kind | `1` means |
 |---|---|---|---|
 | `fn_lock` | 0x74E bit4 | level | Fn lock active (Fn row = media keys) |
+| `fan_boost` | 0x751 bit6 | level | fan-boost overlay on the current profile |
 | `silent_boost` | 0x728 bit0 | level | fan capped at 80% in turbo |
 | `copilot_key_toggle_enable` | 0x728 bit2 | level | Copilot key locked |
 | `ac_auto_boot` | 0x726 bit3 | level | auto power-on when AC is connected |
@@ -137,6 +138,18 @@ fork follows.
 
 ¹ It sits in the trigger byte (0x767) but behaves as a persistent level —
 unlike `super_key_enable`, whose trigger bit self-clears.
+
+> `fan_boost` (0x751 bit6) is an **overlay on the fan mode byte**, not a fourth
+> profile: it combines with quiet/balanced/performance/custom, and the driver
+> already preserves it across profile switches. Write it as a level — the store
+> read-modify-writes that one bit, so it never disturbs the mode bits
+> (turbo 0x10 / user 0x80). The EC additionally has a 0x767 bit2 trigger that
+> *flips* the bit (that is what the keyboard hotkey uses); this driver does not
+> use it, because a level write is idempotent.
+> OEM equivalent: `SetFanBoost(status)` → `b | 0x40` / `b & ~0x40`.
+>
+> Note `fan_boost` (0x751 bit6) and `silent_boost` (0x728 bit0) are two
+> different, unrelated features.
 
 Read/write with the node that matches the name:
 
