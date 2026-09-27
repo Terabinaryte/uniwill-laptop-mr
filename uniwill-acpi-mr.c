@@ -3932,7 +3932,23 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 /* MR fork: 机械革命 (Uniwill ODM) 默认 descriptor —— 最小功能集。
    hwmon/电池不依赖 features；平台性能模式 + 静音狂暴为本分支核心；
    触摸板禁用不在此列：EC 0x7A6 位不影响 Linux I2C-HID 触摸板设备，
-   禁用请走桌面机制（GNOME send-events / xinput，详见 README）。 */
+   禁用请走桌面机制（GNOME send-events / xinput，详见 README）。
+
+   刻意【不】启用的上游 feature 位（都是"本机未知/不成立"，不是遗漏）：
+
+   - USB_C_POWER_PRIORITY (0x7CC bit7)：这版固件里 bit7 是 EC 自己维护的
+     状态位，不是主机可写的设置。证据：固件在 099E2 处 `ORL A,#80` 主动
+     置位；DSDT 把 0x7CC 定义成 8 个独立位 DC0C/TC1C/TC2C/·/TC1P/TC2P/·/
+     TCSA（每个 Type-C 口一对标志）；厂商 GCU 只有 GetTypeCsatusFromEC /
+     GetRoundSocketStatusFromEC / GetPowerFromTypeC（读相邻 0x7CD/0x7CE）
+     这类 Getter，method 表里没有任何 SetTypeC*Priority。上游自己的注释也
+     写明 "2 -> 3: UNIWILL_FEATURE_USB_C_POWER_PRIORITY is removed from the
+     EC firmware"。硬开只会得到一个"写进去被 EC 覆盖"的假开关。
+   - BATTERY_CHARGE_MODES：本机未验证（0x7CC 邻域/充电模式的固件语义未知）。
+   - KEYBOARD_BACKLIGHT：本机未验证，先不开；要试再临时打开实测。
+
+   规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
+   新位先确认那个寄存器归谁，再决定开不开。 */
 static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 	/* FN lock (0x74E bit4) and Win-key/super-key lock (0x768/0x767) are
 	 * verified working on this machine (REPORT 4.9, 2026-08), enable them.
