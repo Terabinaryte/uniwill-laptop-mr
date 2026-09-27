@@ -116,40 +116,62 @@ python3 -c "print(' '.join(['30 20 0']*32))" | sudo tee .../fan_tables
 
 ---
 
-## System setting switches (MR fork, REPORT §4.6.1)
+## Switch attributes: naming and meaning
 
-| attribute | register / bit | on | off |
+The attributes are named after **what they are**, not after the vendor label of
+the EC bit. Earlier versions appended `_toggle_enable` to every switch, which
+explained nothing: some switches are plain **levels** (the bit *is* the state),
+others keep a **status** bit plus a separate **trigger** bit. The suffix was
+dropped upstream in `e013d06` ("Rework keyboard-related functions") and this
+fork follows.
+
+| attribute | register / bit | kind | `1` means |
 |---|---|---|---|
-| `copilot_key_toggle_enable` | 0x728 bit2 | Copilot key locked | unlocked |
-| `ac_recovery_toggle_enable` | 0x726 bit3 | auto power-on when AC connected | disabled |
-| `usb_charge_s5_toggle_enable` | 0x767 bit4 | charge USB ports while system off (S5) | disabled |
+| `fn_lock` | 0x74E bit4 | level | Fn lock active (Fn row = media keys) |
+| `silent_boost` | 0x728 bit0 | level | fan capped at 80% in turbo |
+| `copilot_key_toggle_enable` | 0x728 bit2 | level | Copilot key locked |
+| `ac_auto_boot` | 0x726 bit3 | level | auto power-on when AC is connected |
+| `usb_powershare_high` | 0x767 bit4 | level ¹ | keep powering USB ports while off/hibernating |
+| `super_key_enable` | 0x768 bit0 (**inverted**) + 0x767 bit0 trigger | status + trigger | Win key locked |
+| `touchpad_toggle_enable` | 0x7A6 bit6 (inverted) | level | touchpad toggle **enabled** — *not exposed on this machine*, see note |
+
+¹ It sits in the trigger byte (0x767) but behaves as a persistent level —
+unlike `super_key_enable`, whose trigger bit self-clears.
+
+Read/write with the node that matches the name:
 
 ```sh
-cat .../copilot_key_toggle_enable     # 0/1
-echo 1 | sudo tee .../copilot_key_toggle_enable
+cat .../ac_auto_boot              # 0/1
+echo 1 | sudo tee .../ac_auto_boot
 ```
 
 These mirror the OEM `SetCopilotKey` / `UserSetAcRecoverySwitch` /
 `USB_Charger_ON|OFF` (JIT-decoded IL, tokens 0x06001194 / 0x06001198 /
 0x060011C2|C3).
 
-> `ac_recovery_toggle_enable` (0x726 bit3) lives in the same byte as the
-> custom-mode flag (0x726 bit7) — bit operations are independent.
-> `usb_charge_s5_toggle_enable` (0x767 bit4) shares the trigger byte
-> with the super-key lock trigger (bit0) etc.
+> `ac_auto_boot` (0x726 bit3) lives in the same byte as the custom-mode flag
+> (0x726 bit7) — bit operations are independent.
+> `usb_powershare_high` (0x767 bit4) shares the trigger byte with the
+> super-key lock trigger (bit0) etc.
+>
+> ⚠️ `ac_auto_boot` and `usb_powershare_high` are **mutually exclusive**
+> (upstream ABI: *"Enabling both AC auto boot and USB powershare at the same
+> time is not supported"*).
+>
+> `touchpad_toggle_enable` and `rainbow_animation` / `breathing_in_suspend`
+> are implemented but their `UNIWILL_FEATURE_*` bits are **off** in this
+> machine's descriptor, so the nodes do not exist here (`is_visible`). The
+> touchpad bit does not drive the Linux I2C-HID touchpad anyway — see the
+> touchpad note in README.md.
 
 ---
 
-## Other upstream attributes
+## Other attributes
 
 ```
-fn_lock_toggle_enable      EC 0x74E bit4 (Fn lock status)
-super_key_toggle_enable    EC 0x768 bit0 status + 0x767 bit0 trigger (Win key lock)
-silent_boost               EC 0x728 bit0 (fan capped at 80% in turbo)
-touchpad_toggle_enable     EC 0x7A6 bit6 (see README touchpad note)
-rainbow_animation          lightbar
-breathing_in_suspend       lightbar
-ctgp_offset                NVIDIA CTGP
+ctgp_offset                NVIDIA CTGP dynamic-boost offset
+rainbow_animation          lightbar (feature off on this machine)
+breathing_in_suspend       lightbar (feature off on this machine)
 ```
 
 ---

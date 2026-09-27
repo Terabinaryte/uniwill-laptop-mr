@@ -738,8 +738,25 @@ static const struct regmap_config uniwill_ec_config = {
 	.use_single_write = true,
 };
 
-static ssize_t fn_lock_toggle_enable_store(struct device *dev, struct device_attribute *attr,
-					   const char *buf, size_t count)
+/*
+ * Keyboard-related switches.
+ *
+ * Naming note: these attributes used to carry a "_toggle_enable" suffix,
+ * which told the reader nothing useful.  `fn_lock` is a plain level where the
+ * bit *is* the state;  `super_key_enable` reads a status bit and pulses a
+ * separate trigger bit;  neither is an "enable" switch for something else.
+ * The suffix is dropped here to match upstream commit e013d06 ("Rework
+ * keyboard-related functions");  `touchpad_toggle_enable` keeps the old name
+ * because upstream kept it too.
+ *
+ *   fn_lock                 0x74E bit4  level, 1 = Fn lock active
+ *   super_key_enable        0x768 bit0  status (reported inverted) + 0x767 bit0 trigger
+ *   touchpad_toggle_enable  0x7A6 bit6  level
+ *   silent_boost            0x728 bit0  level, caps the fan at 80% in turbo
+ */
+
+static ssize_t fn_lock_store(struct device *dev, struct device_attribute *attr,
+			     const char *buf, size_t count)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -762,8 +779,8 @@ static ssize_t fn_lock_toggle_enable_store(struct device *dev, struct device_att
 	return count;
 }
 
-static ssize_t fn_lock_toggle_enable_show(struct device *dev, struct device_attribute *attr,
-					  char *buf)
+static ssize_t fn_lock_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -776,10 +793,10 @@ static ssize_t fn_lock_toggle_enable_show(struct device *dev, struct device_attr
 	return sysfs_emit(buf, "%d\n", !!(value & FN_LOCK_STATUS));
 }
 
-static DEVICE_ATTR_RW(fn_lock_toggle_enable);
+static DEVICE_ATTR_RW(fn_lock);
 
-static ssize_t super_key_toggle_enable_store(struct device *dev, struct device_attribute *attr,
-					     const char *buf, size_t count)
+static ssize_t super_key_enable_store(struct device *dev, struct device_attribute *attr,
+				      const char *buf, size_t count)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -811,8 +828,8 @@ static ssize_t super_key_toggle_enable_store(struct device *dev, struct device_a
 	return count;
 }
 
-static ssize_t super_key_toggle_enable_show(struct device *dev, struct device_attribute *attr,
-					    char *buf)
+static ssize_t super_key_enable_show(struct device *dev, struct device_attribute *attr,
+				     char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -825,7 +842,7 @@ static ssize_t super_key_toggle_enable_show(struct device *dev, struct device_at
 	return sysfs_emit(buf, "%d\n", !(value & SUPER_KEY_LOCK_STATUS));
 }
 
-static DEVICE_ATTR_RW(super_key_toggle_enable);
+static DEVICE_ATTR_RW(super_key_enable);
 
 static ssize_t touchpad_toggle_enable_store(struct device *dev, struct device_attribute *attr,
 					    const char *buf, size_t count)
@@ -905,8 +922,8 @@ static DEVICE_ATTR_RW(copilot_key_toggle_enable);
 
 /* MR fork: power-on after AC re-insert (UserSetAcRecoverySwitch, REPORT
  * 4.6.1): 0x726 bit3, 1 = auto power-on when AC is connected. */
-static ssize_t ac_recovery_toggle_enable_show(struct device *dev, struct device_attribute *attr,
-					      char *buf)
+static ssize_t ac_auto_boot_show(struct device *dev, struct device_attribute *attr,
+				 char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -919,8 +936,8 @@ static ssize_t ac_recovery_toggle_enable_show(struct device *dev, struct device_
 	return sysfs_emit(buf, "%d\n", !!(value & AC_RECOVERY_ENABLE));
 }
 
-static ssize_t ac_recovery_toggle_enable_store(struct device *dev, struct device_attribute *attr,
-					       const char *buf, size_t count)
+static ssize_t ac_auto_boot_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	bool enable;
@@ -937,12 +954,12 @@ static ssize_t ac_recovery_toggle_enable_store(struct device *dev, struct device
 
 	return count;
 }
-static DEVICE_ATTR_RW(ac_recovery_toggle_enable);
+static DEVICE_ATTR_RW(ac_auto_boot);
 
 /* MR fork: charge USB ports while the system is off (USB_Charger_ON/OFF,
  * REPORT 4.6.1): 0x767 bit4, 1 = S5 USB charging enabled. */
-static ssize_t usb_charge_s5_toggle_enable_show(struct device *dev, struct device_attribute *attr,
-						char *buf)
+static ssize_t usb_powershare_high_show(struct device *dev, struct device_attribute *attr,
+					char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
@@ -955,8 +972,8 @@ static ssize_t usb_charge_s5_toggle_enable_show(struct device *dev, struct devic
 	return sysfs_emit(buf, "%d\n", !!(value & USB_CHARGE_S5_ENABLE));
 }
 
-static ssize_t usb_charge_s5_toggle_enable_store(struct device *dev, struct device_attribute *attr,
-						 const char *buf, size_t count)
+static ssize_t usb_powershare_high_store(struct device *dev, struct device_attribute *attr,
+					 const char *buf, size_t count)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	bool enable;
@@ -973,7 +990,7 @@ static ssize_t usb_charge_s5_toggle_enable_store(struct device *dev, struct devi
 
 	return count;
 }
-static DEVICE_ATTR_RW(usb_charge_s5_toggle_enable);
+static DEVICE_ATTR_RW(usb_powershare_high);
 
 static ssize_t rainbow_animation_store(struct device *dev, struct device_attribute *attr,
 				       const char *buf, size_t count)
@@ -1890,13 +1907,13 @@ static DEVICE_ATTR_RW(custom_mode);
 
 static struct attribute *uniwill_attrs[] = {
 	/* Keyboard-related */
-	&dev_attr_fn_lock_toggle_enable.attr,
-	&dev_attr_super_key_toggle_enable.attr,
+	&dev_attr_fn_lock.attr,
+	&dev_attr_super_key_enable.attr,
 	&dev_attr_touchpad_toggle_enable.attr,
 	/* MR fork: system setting switches (REPORT 4.6.1) */
 	&dev_attr_copilot_key_toggle_enable.attr,
-	&dev_attr_ac_recovery_toggle_enable.attr,
-	&dev_attr_usb_charge_s5_toggle_enable.attr,
+	&dev_attr_ac_auto_boot.attr,
+	&dev_attr_usb_powershare_high.attr,
 	/* MR fork: custom-mode switch (same shelf as the super-key toggle) */
 	&dev_attr_custom_mode.attr,
 	/* Lightbar-related */
@@ -1918,12 +1935,12 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 	struct device *dev = kobj_to_dev(kobj);
 	struct uniwill_data *data = dev_get_drvdata(dev);
 
-	if (attr == &dev_attr_fn_lock_toggle_enable.attr) {
+	if (attr == &dev_attr_fn_lock.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_FN_LOCK_TOGGLE))
 			return attr->mode;
 	}
 
-	if (attr == &dev_attr_super_key_toggle_enable.attr) {
+	if (attr == &dev_attr_super_key_enable.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_SUPER_KEY_TOGGLE))
 			return attr->mode;
 	}
@@ -1934,8 +1951,8 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 	}
 
 	if (attr == &dev_attr_copilot_key_toggle_enable.attr ||
-	    attr == &dev_attr_ac_recovery_toggle_enable.attr ||
-	    attr == &dev_attr_usb_charge_s5_toggle_enable.attr) {
+	    attr == &dev_attr_ac_auto_boot.attr ||
+	    attr == &dev_attr_usb_powershare_high.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_PLATFORM_PROFILE))
 			return attr->mode;
 	}
