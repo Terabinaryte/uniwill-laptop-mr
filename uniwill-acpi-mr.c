@@ -3951,13 +3951,16 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
          注意与 UCSI 分层：同一时刻 UCSI（ucsi-source-psy-USBC000:00N）
          显示该口 online=1 / Charging / 20V×3.25A=65W，即"PD 协商成功"
          与"EC 接受为电源"是两件事，EC 这一层 UCSI 不提供。
-       * bit1/bit2（TC1C/TC2C）疑似"该口正在充电"，【未验证】：测试期间
-         电池一直是 Full，没有可充工况。
-       * 真正的 USB-C 功率面是两个只读字节：
-         0x7CD = 口1 输入功率(瓦)，0x7CE = 口2 输入功率(瓦)。
-         实测：65W → 0x41(65)、100W → 0x64(100)，换口后两字节互换；
-         另一口插 Type-C 耳机读 0（耳机不供电）。UCSI 也报同样的瓦数，
-         所以瓦数不必由驱动再暴露。
+       * bit1/bit2（TC1C/TC2C）语义【未验证】。唯一一次见到它置位来自一组
+         【无效实验】，不作依据：用 SW3538 降压模块接成 140W 源，而模块
+         输入又取自本机圆口 DC（自反馈环路），负载一变电压就稳不住，EC
+         在充电/电池间反复跳变 —— 该组读数（TC1C=1、电池电流跳变）全部
+         不可用。需要真·100W+ 适配器重测。
+       * USB-C 功率面是两个只读字节：0x7CD = 口1、0x7CE = 口2。
+         注意它们是【协商/可用】功率（瓦），不是实际取电：65W 适配器读
+         0x41(=65)，而功率计串测为 0A（EC 拒绝取电）；100W → 0x64(100)。
+         换口后两字节互换；另一口插 Type-C 耳机读 0。
+         UCSI 报同样的瓦数，所以瓦数不必由驱动再暴露。
        * 厂商 GCU 对 0x7CC/0x7CD/0x7CE 只有 Read（GetTypeCsatusFromEC /
          GetRoundSocketStatusFromEC / GetPowerFromTypeC），方法表里没有任何
          SetTypeC*Priority。上游自己的注释也写明 "2 -> 3:
