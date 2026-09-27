@@ -128,7 +128,7 @@ fork follows.
 | attribute | register / bit | kind | `1` means |
 |---|---|---|---|
 | `fn_lock` | 0x74E bit4 | level | Fn lock active (Fn row = media keys) |
-| `fan_boost` | 0x751 bit6 | level | fan-boost overlay on the current profile |
+| `fan_boost` | 0x751 bit6 | level | both fans pinned to 100% (measured) |
 | `silent_boost` | 0x728 bit0 | level | fan capped at 80% in turbo |
 | `copilot_key_toggle_enable` | 0x728 bit2 | level | Copilot key locked |
 | `ac_auto_boot` | 0x726 bit3 | level | auto power-on when AC is connected |
@@ -150,6 +150,19 @@ unlike `super_key_enable`, whose trigger bit self-clears.
 >
 > Note `fan_boost` (0x751 bit6) and `silent_boost` (0x728 bit0) are two
 > different, unrelated features.
+>
+> **Measured on the reference machine** (on AC, fans near idle), toggling the
+> bit and sampling the driver's own hwmon channels:
+>
+> | `fan_boost` | `pwm1` / `pwm2` | `fan1_input` / `fan2_input` |
+> |---|---|---|
+> | 0 | 128 / 128 (50%) | 2796 / 2833 rpm |
+> | 1 | **255 / 255 (100%)** | **4697 / 4739 rpm** |
+>
+> So the bit really does pin **both** fans to full speed — this is the
+> "FanBoost" switch the OEM console offers. (`EC_FAN_ANALYSIS.md` had labelled
+> the 200/255 = 100% duty row "FanBoost" tentatively and attributed it to
+> conditions `#17/#07`; the effect was right, the trigger is this bit.)
 
 Read/write with the node that matches the name:
 
