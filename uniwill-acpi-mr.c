@@ -3936,15 +3936,30 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 
    刻意【不】启用的上游 feature 位（都是"本机未知/不成立"，不是遗漏）：
 
-   - USB_C_POWER_PRIORITY (0x7CC bit7)：这版固件里 bit7 是 EC 自己维护的
-     状态位，不是主机可写的设置。证据：固件在 099E2 处 `ORL A,#80` 主动
-     置位；DSDT 把 0x7CC 定义成 8 个独立位 DC0C/TC1C/TC2C/·/TC1P/TC2P/·/
-     TCSA（每个 Type-C 口一对标志）；厂商 GCU 只有 GetTypeCsatusFromEC /
-     GetRoundSocketStatusFromEC / GetPowerFromTypeC（读相邻 0x7CD/0x7CE）
-     这类 Getter，method 表里没有任何 SetTypeC*Priority。上游自己的注释也
-     写明 "2 -> 3: UNIWILL_FEATURE_USB_C_POWER_PRIORITY is removed from the
-     EC firmware"。硬开只会得到一个"写进去被 EC 覆盖"的假开关。
-   - BATTERY_CHARGE_MODES：本机未验证（0x7CC 邻域/充电模式的固件语义未知）。
+   - USB_C_POWER_PRIORITY (0x7CC bit7)：这版固件里 0x7CC 是【只读遥测 +
+     EC 维护的状态】，不是主机权威的控制项。实测（2026-09，ACPI ECRR/ECRW
+     直接读写 0x7CC，圆口 DC 供电）：
+
+       * 常态 0x7CC = 0x81：bit0 DC0C = DC 在场；bit7 TCSA = 固件自己置的
+         （固件在 099E2 有 `ORL A,#80` 主动置位路径）。
+       * `ECRW 0x7CC 0x00` 之后读到 0x00 —— 主机【能】写进去；但再读变回
+         0x01，bit0 被固件重算回 1（bit7 未观测到自动恢复）。所以是"EC 会
+         周期性重算"，不是"写不进去"。
+       * bit1/2/4/5（TC1C/TC2C/TC1P/TC2P）在 65W 适配器插任一 Type-C 口时
+         都【没有】置位 —— 该位语义未证实。
+       * 真正的 USB-C 功率面是两个只读字节：
+         0x7CD = 口1 输入功率(瓦)，0x7CE = 口2 输入功率(瓦)。
+         实测插 65W 适配器 → 对应口读 0x41(=65)，换口后两字节互换；
+         另一口插 Type-C 耳机读 0（耳机不供电）。
+       * 厂商 GCU 对 0x7CC/0x7CD/0x7CE 只有 Read（GetTypeCsatusFromEC /
+         GetRoundSocketStatusFromEC / GetPowerFromTypeC），方法表里没有任何
+         SetTypeC*Priority。上游自己的注释也写明 "2 -> 3:
+         UNIWILL_FEATURE_USB_C_POWER_PRIORITY is removed from the EC
+         firmware"。
+
+     结论：上游"写 bit7 选 charging/performance 再读回"在本机没有对应物
+     —— 开了既是假开关、也是假读数。永久不启用。
+   - BATTERY_CHARGE_MODES：本机未验证（充电模式的固件语义未知）。
    - KEYBOARD_BACKLIGHT：本机未验证，先不开；要试再临时打开实测。
 
    规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
