@@ -1,0 +1,5 @@
+# This fork is maintained as a patch source against upstream, whose blobs are
+# LF. Keep everything LF: the fork's blobs used to be CRLF, which made every
+# diff against upstream look like a whole-file rewrite (~5x inflation) and
+# would make rebases painful.
+* text=auto eol=lf
