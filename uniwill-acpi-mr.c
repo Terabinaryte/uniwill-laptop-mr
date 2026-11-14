@@ -349,6 +349,10 @@
  * Write sequence: read-modify-write, preserve low 7 bits. */
 #define EC_ADDR_UNIVERSAL_FAN_CTRL	0x07C5
 #define SPLIT_TABLES			BIT(7)
+/* MR fork: bits 2..0 of 0x7C5 hold the keyboard breathing index (1..4,
+ * 0 = off). The register is shared with the fan-table control bit above,
+ * so every write is a read-modify-write. */
+#define KBD_BREATH_MASK			GENMASK(2, 0)
 
 #define EC_ADDR_AP_OEM_6		0x07C6
 #define ENABLE_UNIVERSAL_FAN_CTRL	BIT(2)
@@ -468,6 +472,7 @@ struct uniwill_data {
 	bool kbd_led_single_color;
 	u8 kbd_led_max_brightness;
 	unsigned int last_kbd_status;
+	struct mutex kbd_effect_lock;	/* Protects the keyboard effect bits */
 	union {
 		struct {
 			/* Protects writes to the RGB keyboard backlight registers */
@@ -596,6 +601,9 @@ static const struct key_entry uniwill_keymap[] = {
 
 	/* Reported when the user wants to toggle the webcam */
 	{ KE_IGNORE,    UNIWILL_OSD_WEBCAM_TOGGLE,              { KEY_UNKNOWN }},
+
+	/* Reported when the user wants to rotate the (lay-flat) screen by 180 degrees */
+	{ KE_KEY,       UNIWILL_OSD_ROTATE_SCREEN,              { KEY_ROTATE_DISPLAY }},
 
 	{ KE_END }
 };
@@ -2235,6 +2243,146 @@ static ssize_t usb_powershare_high_show(struct device *dev, struct device_attrib
 
 static DEVICE_ATTR_RW(usb_powershare_high);
 
+/*
+ * MR fork: keyboard backlight effect control.
+ *
+ * EC 0x767 bit7 (RGB_RAINBOW_EFFECT, OEM "RGBKeybaordWelcome_Trigger") makes
+ * the EC play its firmware rainbow animation, EC 0x7C5 bits 2..0 select the
+ * breathing index (1..4, 0 = off). Both are independent of the static color
+ * programmed through the LED class device.
+ */
+static ssize_t kbd_effect_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int trigger, fan_ctrl;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_TRIGGER, &trigger);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, &fan_ctrl);
+	if (ret < 0)
+		return ret;
+
+	if (trigger & RGB_RAINBOW_EFFECT)
+		return sysfs_emit(buf, "rainbow\n");
+	if (fan_ctrl & KBD_BREATH_MASK)
+		return sysfs_emit(buf, "breath\n");
+
+	return sysfs_emit(buf, "static\n");
+}
+
+static ssize_t kbd_effect_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int fan_ctrl;
+	int ret;
+
+	guard(mutex)(&data->kbd_effect_lock);
+
+	if (sysfs_streq(buf, "static")) {
+		ret = regmap_update_bits(data->regmap, EC_ADDR_TRIGGER,
+					 RGB_RAINBOW_EFFECT, 0);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_update_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL,
+					 KBD_BREATH_MASK, 0);
+		if (ret < 0)
+			return ret;
+
+		/*
+		 * Re-latch the static color, otherwise the EC keeps the last
+		 * frame of the animation on screen.
+		 */
+		ret = regmap_write_bits(data->regmap, EC_ADDR_TRIGGER,
+					RGB_APPLY_COLOR, RGB_APPLY_COLOR);
+		if (ret < 0)
+			return ret;
+	} else if (sysfs_streq(buf, "rainbow")) {
+		ret = regmap_update_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL,
+					 KBD_BREATH_MASK, 0);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_update_bits(data->regmap, EC_ADDR_TRIGGER,
+					 RGB_RAINBOW_EFFECT, RGB_RAINBOW_EFFECT);
+		if (ret < 0)
+			return ret;
+	} else if (sysfs_streq(buf, "breath")) {
+		ret = regmap_update_bits(data->regmap, EC_ADDR_TRIGGER,
+					 RGB_RAINBOW_EFFECT, 0);
+		if (ret < 0)
+			return ret;
+
+		ret = regmap_read(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, &fan_ctrl);
+		if (ret < 0)
+			return ret;
+
+		/* A zero index would disable breathing, so start at 1. */
+		if (!(fan_ctrl & KBD_BREATH_MASK))
+			ret = regmap_update_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL,
+						 KBD_BREATH_MASK, 1);
+		if (ret < 0)
+			return ret;
+	} else {
+		return -EINVAL;
+	}
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(kbd_effect);
+
+static ssize_t kbd_breath_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int fan_ctrl;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, &fan_ctrl);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", (unsigned int)(fan_ctrl & KBD_BREATH_MASK));
+}
+
+static ssize_t kbd_breath_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int value;
+	int ret;
+
+	ret = kstrtouint(buf, 0, &value);
+	if (ret < 0)
+		return ret;
+
+	if (value > 4)
+		return -EINVAL;
+
+	guard(mutex)(&data->kbd_effect_lock);
+
+	/* Breathing replaces the rainbow animation. */
+	if (value) {
+		ret = regmap_update_bits(data->regmap, EC_ADDR_TRIGGER,
+					 RGB_RAINBOW_EFFECT, 0);
+		if (ret < 0)
+			return ret;
+	}
+
+	ret = regmap_update_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL,
+				 KBD_BREATH_MASK, FIELD_PREP(KBD_BREATH_MASK, value));
+	if (ret < 0)
+		return ret;
+
+	return count;
+}
+
+static DEVICE_ATTR_RW(kbd_breath);
+
 static struct attribute *uniwill_attrs[] = {
 	/* Keyboard-related */
 	&dev_attr_fn_lock.attr,
@@ -2246,6 +2394,9 @@ static struct attribute *uniwill_attrs[] = {
 	&dev_attr_usb_powershare_high.attr,
 	/* MR fork: custom-mode switch (same shelf as the super-key toggle) */
 	&dev_attr_custom_mode.attr,
+	/* MR fork: keyboard backlight effect bits */
+	&dev_attr_kbd_effect.attr,
+	&dev_attr_kbd_breath.attr,
 	/* Lightbar-related */
 	&dev_attr_rainbow_animation.attr,
 	&dev_attr_breathing_in_suspend.attr,
@@ -2296,6 +2447,11 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 
 	if (attr == &dev_attr_ctgp_offset.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL))
+			return attr->mode;
+	}
+
+	if (attr == &dev_attr_kbd_effect.attr || attr == &dev_attr_kbd_breath.attr) {
+		if (uniwill_device_supports(data, UNIWILL_FEATURE_KEYBOARD_BACKLIGHT))
 			return attr->mode;
 	}
 
@@ -2860,6 +3016,10 @@ static int uniwill_kbd_led_init(struct uniwill_data *data)
 
 	if (!uniwill_device_supports(data, UNIWILL_FEATURE_KEYBOARD_BACKLIGHT))
 		return 0;
+
+	ret = devm_mutex_init(data->dev, &data->kbd_effect_lock);
+	if (ret < 0)
+		return ret;
 
 	ret = regmap_read(data->regmap, EC_ADDR_SUPPORT_2, &regval);
 	if (ret < 0)
@@ -3970,7 +4130,10 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
      结论：上游"写 bit7 选 charging/performance 再读回"在本机没有对应物
      —— 开了既是假开关、也是假读数。永久不启用。
    - BATTERY_CHARGE_MODES：本机未验证（充电模式的固件语义未知）。
-   - KEYBOARD_BACKLIGHT：本机未验证，先不开；要试再临时打开实测。
+   - KEYBOARD_BACKLIGHT：本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
+     0x76B = R/G/B 等级 0..50，0x78C bit5-7 = 亮度，0x78C bit1 = 开关，
+     0x78C bit4 = 自清零触发；无 USB-HID 键盘 RGB），因此走 RGB 路径
+     （kbd_led_single_color = false），亮度 4 档（0..4）。
 
    规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
    新位先确认那个寄存器归谁，再决定开不开。 */
@@ -3985,7 +4148,10 @@ static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 		    UNIWILL_FEATURE_AC_AUTO_BOOT | UNIWILL_FEATURE_USB_POWERSHARE |
 		    UNIWILL_FEATURE_PLATFORM_PROFILE | UNIWILL_FEATURE_SILENT_TURBO |
 		    UNIWILL_FEATURE_FN_LOCK | UNIWILL_FEATURE_SUPER_KEY |
-		    UNIWILL_FEATURE_FAN_BOOST,
+		    UNIWILL_FEATURE_FAN_BOOST |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
 };
 
 static const struct dmi_system_id uniwill_dmi_table[] __initconst = {

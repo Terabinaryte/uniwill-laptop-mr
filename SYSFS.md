@@ -192,6 +192,40 @@ These mirror the OEM `SetCopilotKey` / `UserSetAcRecoverySwitch` /
 
 ---
 
+## Keyboard backlight (MR fork)
+
+The backlight is a standard LED class device, **not** a sysfs attribute:
+
+```
+/sys/class/leds/uniwill_acpi_mr:multicolor:kbd_backlight/   # RGB, single zone
+    brightness          0..4          overall level (0 = off)
+    multi_intensity     "R G B"       per channel, 0..50 (50 = full)
+```
+
+`0x000000` is rejected by the EC (it means "restore the factory color"), so the
+driver writes `1 1 1` instead — use `brightness = 0` to actually turn the light
+off. EC registers: `0x769/0x76A/0x76B` = R/G/B, `0x78C` bit5-7 = brightness,
+bit4 = apply, bit1 = power off.
+
+Two effect bits are exposed as attributes (REPORT 4.11):
+
+| attribute | register | values |
+|---|---|---|
+| `kbd_effect` | `0x767` bit7 (rainbow) + `0x7C5` bits2-0 (breath) | `static`, `rainbow`, `breath` |
+| `kbd_breath` | `0x7C5` bits2-0 | `0..4` (0 = off) |
+
+```
+echo rainbow > kbd_effect      # firmware rainbow animation
+echo breath  > kbd_effect      # breathing, index kept/defaults to 1
+echo 3 > kbd_breath            # breathing index 1..4 (0 = off)
+echo static  > kbd_effect      # back to the static color, re-latched
+```
+
+> `0x7C5` bit7 is the fan-table control bit (`SPLIT_TABLES`), so the driver
+> always read-modify-writes bits2-0 and never touches bit7.
+
+---
+
 ## Other attributes
 
 ```
