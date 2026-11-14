@@ -362,6 +362,29 @@
 #define EC_ADDR_USB_C_POWER_PRIORITY	0x07CC
 #define USB_C_POWER_PRIORITY		BIT(7)
 
+/* MR fork: on this firmware the same byte is the Type-C / DC status register
+ * (DSDT \_SB.INOU field layout, offset 0x7CC):
+ *   bit0 DC0C   barrel DC present
+ *   bit1 TC1C   port 1 "charging" (OEM code tests TC1C|TC2C, unverified here)
+ *   bit2 TC2C   port 2 "charging"
+ *   bit4 TC1P   port 1 accepted as system power (measured 2026-09: a 65 W
+ *               adapter does not set it, a 100 W one does; it follows an EC
+ *               power threshold, not the PD contract)
+ *   bit5 TC2P   port 2 accepted as system power
+ *   bit7 TCSA   set by the EC itself (099E2: ORL A,#80)
+ * 0x7CD/0x7CE are the negotiated (not actual) input power of port 1/2 in
+ * watts; 0x49F bits 3..6 are the barrel adapter's wattage code. */
+#define EC_ADDR_TYPEC_STATUS		EC_ADDR_USB_C_POWER_PRIORITY
+#define TYPEC_DC_PRESENT		BIT(0)
+#define TYPEC_PORT1_SOURCE		BIT(4)
+#define TYPEC_PORT2_SOURCE		BIT(5)
+
+#define EC_ADDR_USB_C1_POWER		0x07CD
+#define EC_ADDR_USB_C2_POWER		0x07CE
+
+#define EC_ADDR_ADAPTER_WATT		0x049F
+#define ADAPTER_WATT_MASK		GENMASK(6, 3)
+
 /* Same bits as EC_ADDR_LIGHTBAR_AC_CTRL except LIGHTBAR_S3_OFF */
 #define EC_ADDR_LIGHTBAR_BAT_CTRL	0x07E2
 
@@ -437,6 +460,7 @@
 #define UNIWILL_FEATURE_PLATFORM_PROFILE	BIT(15)
 #define UNIWILL_FEATURE_SILENT_TURBO		BIT(16)
 #define UNIWILL_FEATURE_FAN_BOOST		BIT(17)
+#define UNIWILL_FEATURE_POWER_INPUT		BIT(18)
 
 enum usb_c_power_priority_options {
 	USB_C_POWER_PRIORITY_CHARGING = 0,
@@ -797,6 +821,9 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
 	case EC_ADDR_VRM_SPL:
 	case EC_ADDR_VRM_SPPT:
 	case EC_ADDR_USB_C_POWER_PRIORITY:
+	case EC_ADDR_USB_C1_POWER:
+	case EC_ADDR_USB_C2_POWER:
+	case EC_ADDR_ADAPTER_WATT:
 		return true;
 	default:
 		return uniwill_in_fan_table_range(reg);
@@ -837,6 +864,9 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
 	case EC_ADDR_VRM_SPL:
 	case EC_ADDR_VRM_SPPT:
 	case EC_ADDR_USB_C_POWER_PRIORITY:
+	case EC_ADDR_USB_C1_POWER:
+	case EC_ADDR_USB_C2_POWER:
+	case EC_ADDR_ADAPTER_WATT:
 		return true;
 	default:
 		return uniwill_in_fan_table_range(reg);
@@ -2140,6 +2170,134 @@ static int usb_c_power_priority_init(struct uniwill_data *data)
 	return 0;
 }
 
+/*
+ * MR fork: read-only power-input telemetry (barrel DC + both USB-C ports).
+ *
+ * Everything below is the EC's view of the input path, not a measurement of
+ * the actual draw: 0x7CD/0x7CE carry the negotiated (available) watts, so a
+ * 65 W USB-C adapter reads 0x41 while a meter in series shows 0 A because the
+ * EC refuses to take power from it. UCSI reports the same wattage, but not
+ * whether the EC accepts the port as a source - that is TC1P/TC2P.
+ */
+
+/* Wattage codes the EC puts in 0x49F bits 3..6, as mapped by the OEM service
+ * (GetAdapterWattFromEC, 1183 = 0x49F, v & 0x78); 150 W is its fallback. */
+static unsigned int uniwill_adapter_watt(unsigned int code)
+{
+	switch (code) {
+	case 0:		return 330;
+	case 8:		return 230;
+	case 16:	return 180;
+	case 24:	return 150;
+	case 32:	return 120;
+	case 40:	return 90;
+	case 48:	return 65;
+	case 56:	return 40;
+	case 64:	return 280;
+	case 72:	return 210;
+	case 80:	return 250;
+	case 88:	return 420;
+	case 96:	return 240;
+	default:	return 150;
+	}
+}
+
+static ssize_t dc_present_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_TYPEC_STATUS, &status);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", !!(status & TYPEC_DC_PRESENT));
+}
+
+static DEVICE_ATTR_RO(dc_present);
+
+/*
+ * The rated wattage of the barrel adapter the EC identified. Without a barrel
+ * adapter the code is meaningless (0 maps to 330 W), so report 0 instead;
+ * a USB-C source is described by usb_c*_power/usb_c*_online.
+ */
+static ssize_t adapter_power_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int status, code;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_TYPEC_STATUS, &status);
+	if (ret < 0)
+		return ret;
+
+	if (!(status & TYPEC_DC_PRESENT))
+		return sysfs_emit(buf, "0\n");
+
+	ret = regmap_read(data->regmap, EC_ADDR_ADAPTER_WATT, &code);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", uniwill_adapter_watt(code & ADAPTER_WATT_MASK));
+}
+
+static DEVICE_ATTR_RO(adapter_power);
+
+static ssize_t uniwill_usb_c_online_show(struct device *dev, unsigned int bit, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int status;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_TYPEC_STATUS, &status);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", !!(status & bit));
+}
+
+static ssize_t usb_c1_online_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return uniwill_usb_c_online_show(dev, TYPEC_PORT1_SOURCE, buf);
+}
+
+static DEVICE_ATTR_RO(usb_c1_online);
+
+static ssize_t usb_c2_online_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return uniwill_usb_c_online_show(dev, TYPEC_PORT2_SOURCE, buf);
+}
+
+static DEVICE_ATTR_RO(usb_c2_online);
+
+static ssize_t uniwill_usb_c_power_show(struct device *dev, unsigned int reg, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read(data->regmap, reg, &value);
+	if (ret < 0)
+		return ret;
+
+	return sysfs_emit(buf, "%u\n", value);
+}
+
+static ssize_t usb_c1_power_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return uniwill_usb_c_power_show(dev, EC_ADDR_USB_C1_POWER, buf);
+}
+
+static DEVICE_ATTR_RO(usb_c1_power);
+
+static ssize_t usb_c2_power_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	return uniwill_usb_c_power_show(dev, EC_ADDR_USB_C2_POWER, buf);
+}
+
+static DEVICE_ATTR_RO(usb_c2_power);
+
 static ssize_t ac_auto_boot_store(struct device *dev, struct device_attribute *attr,
 				  const char *buf, size_t count)
 {
@@ -2411,6 +2569,13 @@ static struct attribute *uniwill_attrs[] = {
 	&dev_attr_fan_tables.attr,
 	/* Upstream: USB-C power distribution profile */
 	&dev_attr_usb_c_power_priority.attr,
+	/* MR fork: USB-C / DC power-input telemetry (read-only) */
+	&dev_attr_dc_present.attr,
+	&dev_attr_adapter_power.attr,
+	&dev_attr_usb_c1_power.attr,
+	&dev_attr_usb_c2_power.attr,
+	&dev_attr_usb_c1_online.attr,
+	&dev_attr_usb_c2_online.attr,
 	NULL
 };
 
@@ -2476,6 +2641,16 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 
 	if (attr == &dev_attr_usb_c_power_priority.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_USB_C_POWER_PRIORITY))
+			return attr->mode;
+	}
+
+	if (attr == &dev_attr_dc_present.attr ||
+	    attr == &dev_attr_adapter_power.attr ||
+	    attr == &dev_attr_usb_c1_power.attr ||
+	    attr == &dev_attr_usb_c2_power.attr ||
+	    attr == &dev_attr_usb_c1_online.attr ||
+	    attr == &dev_attr_usb_c2_online.attr) {
+		if (uniwill_device_supports(data, UNIWILL_FEATURE_POWER_INPUT))
 			return attr->mode;
 	}
 
@@ -4129,6 +4304,11 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 
      结论：上游"写 bit7 选 charging/performance 再读回"在本机没有对应物
      —— 开了既是假开关、也是假读数。永久不启用。
+
+     注：同一个字节仍以【只读遥测】的形式暴露给用户态，
+     走 MR 自己的 UNIWILL_FEATURE_POWER_INPUT（dc_present / adapter_power /
+     usb_c1_power / usb_c2_power / usb_c1_online / usb_c2_online），
+     不写 0x7CC，也不复用上面这个上游 feature 位。
    - BATTERY_CHARGE_MODES：本机未验证（充电模式的固件语义未知）。
    - KEYBOARD_BACKLIGHT：本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
      0x76B = R/G/B 等级 0..50，0x78C bit5-7 = 亮度，0x78C bit1 = 开关，
@@ -4141,7 +4321,9 @@ static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 	/* FN lock (0x74E bit4) and Win-key/super-key lock (0x768/0x767) are
 	 * verified working on this machine (REPORT 4.9, 2026-08), enable them.
 	 * Fan boost (0x751 bit6) is offered by the OEM service on this machine
-	 * as well; the switch only read-modify-writes that one bit. */
+	 * as well; the switch only read-modify-writes that one bit.
+	 * POWER_INPUT is read-only telemetry: barrel DC present, adapter wattage
+	 * (0x49F), and per-port USB-C power/online (0x7CC bits 4/5, 0x7CD/0x7CE). */
 	.features = UNIWILL_FEATURE_CPU_TEMP | UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN | UNIWILL_FEATURE_SECONDARY_FAN |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_LIMIT |
@@ -4149,7 +4331,8 @@ static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 		    UNIWILL_FEATURE_PLATFORM_PROFILE | UNIWILL_FEATURE_SILENT_TURBO |
 		    UNIWILL_FEATURE_FN_LOCK | UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_FAN_BOOST |
-		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT |
+		    UNIWILL_FEATURE_POWER_INPUT,
 	.kbd_led_single_color = false,
 	.kbd_led_max_brightness = 4,
 };

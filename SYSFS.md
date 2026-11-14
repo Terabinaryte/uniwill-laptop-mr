@@ -226,6 +226,52 @@ echo static  > kbd_effect      # back to the static color, re-latched
 
 ---
 
+## Power input: barrel DC + USB-C (MR fork)
+
+Read-only telemetry for the input path. These nodes exist when the descriptor
+sets `UNIWILL_FEATURE_POWER_INPUT` (this machine does); nothing here writes
+`0x7CC` or the upstream `usb_c_power_priority` bit.
+
+| attribute | source | meaning |
+|---|---|---|
+| `dc_present` | `0x7CC` bit0 (DC0C) | barrel DC socket has an adapter |
+| `adapter_power` | `0x49F` bits3-6 | rated watts of the barrel adapter; `0` when `dc_present` is 0 |
+| `usb_c1_power` | `0x7CD` | port 1 negotiated input power, watts |
+| `usb_c2_power` | `0x7CE` | port 2 negotiated input power, watts |
+| `usb_c1_online` | `0x7CC` bit4 (TC1P) | port 1 accepted as system power |
+| `usb_c2_online` | `0x7CC` bit5 (TC2P) | port 2 accepted as system power |
+
+```sh
+cd /sys/bus/platform/devices/INOU0000:00
+for f in dc_present adapter_power usb_c1_power usb_c2_power usb_c1_online usb_c2_online; do
+        printf '%-16s %s\n' "$f" "$(cat $f)"
+done
+```
+
+Reading these:
+
+- **`usb_c*_power` is negotiated/available wattage, not the actual draw.**
+  A 65 W USB-C adapter reads `65` while a meter in series shows 0 A — the EC
+  refuses to take power from it. UCSI (`ucsi-source-psy-USBC000:00N`) reports
+  the same watts; what it does not report is whether the EC accepted the port.
+- **`usb_c*_online` is that acceptance bit.** Measured 2026-09: a 65 W adapter
+  leaves it 0, a 100 W one sets it, and re-plugging the 65 W adapter does not
+  change that — it follows an EC power threshold between 65 W and 100 W, not
+  the PD contract. So UCSI can say `online=1 / Charging` while this reads 0.
+- **`dc_present` is the barrel socket only.** Total AC (barrel *or* USB-C) is
+  the standard `power_supply` view: `BAT0` / the Mains device.
+- **`adapter_power` is a lookup of the EC's code**, not a measurement:
+  `0→330 8→230 16→180 24→150 32→120 40→90 48→65 56→40 64→280 72→210 80→250
+  88→420 96→240`, unknown codes → 150 (the OEM service's fallback). Code 0
+  is also the "no adapter" value on this EC, which is why the node reports 0
+  whenever `dc_present` is 0.
+- `0x7CC` bits 1/2 (TC1C/TC2C) are **not** exposed: the OEM treats TC1C|TC2C
+  as "Type-C charging", but this machine has never been observed setting them
+  from a valid source (the one run that did used a self-referential bench
+  supply and was discarded). bit7 (TCSA) is maintained by the EC itself.
+
+---
+
 ## Other attributes
 
 ```
