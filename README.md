@@ -48,6 +48,8 @@ sudo modprobe uniwill-laptop-mr        # DMI entry matches this machine now
 
 Needs a recent kernel (>= 7.2, matching the upstream this fork now tracks) with headers
 installed; build out-of-tree with the standalone Makefile (this repo).
+The lightbar rainbow trigger needs `CONFIG_LEDS_TRIGGERS`; the out-of-tree build
+does not `select` it, so enable it in your kernel config.
 
 ## MR fork features: performance mode (EC 0x751)
 

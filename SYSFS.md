@@ -184,11 +184,15 @@ These mirror the OEM `SetCopilotKey` / `UserSetAcRecoverySwitch` /
 > (upstream ABI: *"Enabling both AC auto boot and USB powershare at the same
 > time is not supported"*).
 >
-> `touchpad_toggle_enable` and `rainbow_animation` / `breathing_in_suspend`
-> are implemented but their `UNIWILL_FEATURE_*` bits are **off** in this
-> machine's descriptor, so the nodes do not exist here (`is_visible`). The
-> touchpad bit does not drive the Linux I2C-HID touchpad anyway — see the
-> touchpad note in README.md.
+> `touchpad_toggle_enable` and `breathing_in_suspend` are implemented but their
+> `UNIWILL_FEATURE_*` bits are **off** in this machine's descriptor, so the
+> nodes do not exist here (`is_visible`). The touchpad bit does not drive the
+> Linux I2C-HID touchpad anyway — see the touchpad note in README.md.
+>
+> The lightbar rainbow animation is no longer a sysfs attribute; enable it by
+> selecting the `uniwill-rainbow` LED trigger, e.g.
+> `echo uniwill-rainbow | sudo tee /sys/class/leds/uniwill_acpi_mr:rgb:status/trigger`
+> (that LED exists only when the descriptor has the LIGHTBAR feature).
 
 ---
 
@@ -197,7 +201,7 @@ These mirror the OEM `SetCopilotKey` / `UserSetAcRecoverySwitch` /
 The backlight is a standard LED class device, **not** a sysfs attribute:
 
 ```
-/sys/class/leds/uniwill_acpi_mr:multicolor:kbd_backlight/   # RGB, single zone
+/sys/class/leds/uniwill_acpi_mr:rgb:kbd_backlight/   # RGB, single zone
     brightness          0..4          overall level (0 = off)
     multi_intensity     "R G B"       per channel, 0..50 (50 = full)
 ```
@@ -276,7 +280,6 @@ Reading these:
 
 ```
 ctgp_offset                NVIDIA CTGP dynamic-boost offset
-rainbow_animation          lightbar (feature off on this machine)
 breathing_in_suspend       lightbar (feature off on this machine)
 ```
 
