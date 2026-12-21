@@ -16,13 +16,16 @@ power limits, system switches).
 - Module renamed: `uniwill-laptop.ko` -> **`uniwill-laptop-mr.ko`**
   (load with `modprobe uniwill-laptop-mr` / `insmod uniwill-laptop-mr.ko`)
 - Driver names: `uniwill_acpi_mr` / `uniwill-wmi-mr` (avoid clashing with mainline)
-- Added DMI entry for Mechrevo (Uniwill ODM) machines
-  - Verified on-device (2026-08): vendor `MECHREVO` + board `JIAOLONG Series-X6xR55xK`
-    (`dmidecode`/sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series, BIOS AMI N.1.40MRO56)
-  - Exact match (vendor + board) so other Mechrevo models need their own entry
-- Default Mechrevo descriptor enables HWMON + BATTERY + PLATFORM_PROFILE +
-  SILENT_TURBO (custom-mode primitives always exposed); FN_LOCK/TOUCHPAD/
-  LIGHTBAR intentionally **not** enabled (see touchpad note below)
+- Added DMI entry/descriptor for Mechrevo X6DR57TK (JIAOLONG Series, Uniwill ODM)
+  - Verified on-device (2026-08): vendor `MECHREVO` + board `JIAOLONG Series-X6xR55xK`;
+    model code X6DR57TK, BIOS `X6DR5xxKN` N.1.49MRO58
+    (sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series)
+  - Exact match (vendor + board) so other Mechrevo models need their own entry/descriptor
+- Default X6DR57TK descriptor enables HWMON + battery + platform_profile +
+  silent turbo + FN/super-key lock + fan boost + keyboard backlight +
+  AC auto boot / USB powershare / charge limit + read-only power-input
+  telemetry (custom-mode primitives always exposed); TOUCHPAD and LIGHTBAR
+  remain disabled (see touchpad note below)
 - WMI GUID / ACPI ID unchanged (`ABBC0F72-...` / `INOU0000`) — hardware matching untouched
 
 ## Touchpad note (important)
