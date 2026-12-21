@@ -22,11 +22,11 @@ power limits, system switches).
     model code X6DR57TK, BIOS `X6DR5xxKN` N.1.49MRO58
     (sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series)
   - Exact match (vendor + board) so other Mechrevo models need their own entry/descriptor
-- Default X6DR57TK descriptor enables HWMON + battery + platform_profile +
-  silent turbo + FN/super-key lock + fan boost + keyboard backlight +
-  AC auto boot / USB powershare / charge limit + read-only power-input
-  telemetry (custom-mode primitives always exposed); TOUCHPAD and LIGHTBAR
-  remain disabled (see touchpad note below)
+- Default JIAOLONG Series-X6xR55xK descriptor enables HWMON + battery +
+  platform_profile + silent turbo + FN/super-key lock + fan boost + keyboard
+  backlight + NVIDIA cTGP + AC auto boot / USB powershare / charge limit +
+  read-only power-input telemetry (custom-mode primitives always exposed);
+  TOUCHPAD and LIGHTBAR remain disabled (see touchpad note below)
 - WMI GUID / ACPI ID unchanged (`ABBC0F72-...` / `INOU0000`) — hardware matching untouched
 
 ## Touchpad note (important)

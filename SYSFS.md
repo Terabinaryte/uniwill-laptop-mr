@@ -276,10 +276,44 @@ Reading these:
 
 ---
 
+## NVIDIA cTGP / Dynamic Boost
+
+Enabled on this machine (`UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL`):
+
+```
+/sys/bus/platform/devices/INOU0000:00/ctgp_offset    # 0..255, watts
+```
+
+This is not an absolute GPU power limit. It is the configurable TGP offset
+added on top of the GPU's base TGP (EC 0x744). Base TGP, max TGP and therefore
+the maximum offset are device/GPU-specific and enforced by the EC/VBIOS; the
+driver does not hardcode values such as 115 W (RTX 5060/5070) or 140 W
+(RTX 5070 Ti).
+
+Dynamic Boost shares the same max TGP ceiling, so:
+
+```
+base TGP + ctgp_offset + Dynamic Boost <= max TGP
+```
+
+Writing the maximum offset leaves no window for Dynamic Boost (the GPU is
+always prioritized); writing 0 gives Dynamic Boost the full remaining window.
+At probe the driver also initialises the internal TPP/DB registers
+(`0x745=255`, `0x746=25`) and enables the cTGP/DB control bits (`0x743`
+bits 0..2); these are not user-facing.
+
+The same `0x743`-`0x747` range is also `MYFAN2 L1-L5 PWM` in the vendor EC
+spec; this fork does not use the MYFAN2 user-PWM interface.
+
+Check the device limits with `nvidia-smi -q -d POWER` (or
+`nvidia-smi --query-gpu=power.default_limit,power.max_limit --format=csv`).
+
+---
+
 ## Other attributes
 
 ```
-ctgp_offset                NVIDIA CTGP dynamic-boost offset
+ctgp_offset                NVIDIA cTGP offset (see above)
 breathing_in_suspend       lightbar (feature off on this machine)
 ```
 

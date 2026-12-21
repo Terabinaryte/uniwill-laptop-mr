@@ -4472,7 +4472,7 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
    触摸板禁用不在此列：EC 0x7A6 位不影响 Linux I2C-HID 触摸板设备，
    禁用请走桌面机制（GNOME send-events / xinput，详见 README）。
 
-   刻意【不】启用的上游 feature 位（都是"本机未知/不成立"，不是遗漏）：
+   上游 feature 位说明（刻意不启用的不是遗漏）：
 
    - USB_C_POWER_PRIORITY (0x7CC bit7)：这版固件里 0x7CC 是【只读遥测 +
      EC 维护的状态】，不是主机权威的控制项。实测（2026-09，ACPI ECRR/ECRW
@@ -4512,11 +4512,16 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
      走 MR 自己的 UNIWILL_FEATURE_POWER_INPUT（dc_present / adapter_power /
      usb_c1_power / usb_c2_power / usb_c1_online / usb_c2_online），
      不写 0x7CC，也不复用上面这个上游 feature 位。
-   - BATTERY_CHARGE_MODES：本机未验证（充电模式的固件语义未知）。
-   - KEYBOARD_BACKLIGHT：本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
+   - BATTERY_CHARGE_MODES：本机硬件支持（上游待合入 descriptor 已启用），
+     但 fork 尚未实现/验证相关接口，暂时保持关闭。
+   - 已启用：KEYBOARD_BACKLIGHT。本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
      0x76B = R/G/B 等级 0..50，0x78C bit5-7 = 亮度，0x78C bit1 = 开关，
      0x78C bit4 = 自清零触发；无 USB-HID 键盘 RGB），因此走 RGB 路径
      （kbd_led_single_color = false），亮度 4 档（0..4）。
+   - 已启用：NVIDIA_CTGP_CONTROL。ctgp_offset 写 EC 0x744，是相对 base TGP
+     的瓦数偏移；base/max TGP 和 Dynamic Boost 共同的上限由 EC/VBIOS 按
+     GPU 型号决定，驱动不硬编码。0x743-0x747 在 GCU ECSpec 里也对应 MYFAN2
+     L1-L5 PWM，本 fork 不使用那组用户 PWM 接口。
 
    规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
    新位先确认那个寄存器归谁，再决定开不开。 */
@@ -4529,6 +4534,7 @@ static struct uniwill_device_descriptor mechrevo_jiaolong_series_x6xr55xk __init
 	 * (0x49F), and per-port USB-C power/online (0x7CC bits 4/5, 0x7CD/0x7CE). */
 	.features = UNIWILL_FEATURE_CPU_TEMP | UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN | UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_LIMIT |
 		    UNIWILL_FEATURE_AC_AUTO_BOOT | UNIWILL_FEATURE_USB_POWERSHARE |
 		    UNIWILL_FEATURE_PLATFORM_PROFILE | UNIWILL_FEATURE_SILENT_TURBO |
