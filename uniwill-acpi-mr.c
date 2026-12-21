@@ -4467,7 +4467,7 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 	.kbd_led_max_brightness = 2,
 };
 
-/* MR fork: 机械革命 X6DR57TK (JIAOLONG Series, Uniwill ODM) 专用 descriptor。
+/* MR fork: 机械革命 JIAOLONG Series-X6xR55xK (X6DR57TK, Uniwill ODM) 专用 descriptor。
    hwmon/电池不依赖 features；平台性能模式 + 静音狂暴为本分支核心；
    触摸板禁用不在此列：EC 0x7A6 位不影响 Linux I2C-HID 触摸板设备，
    禁用请走桌面机制（GNOME send-events / xinput，详见 README）。
@@ -4520,7 +4520,7 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 
    规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
    新位先确认那个寄存器归谁，再决定开不开。 */
-static struct uniwill_device_descriptor x6dr57tk_descriptor __initdata = {
+static struct uniwill_device_descriptor mechrevo_jiaolong_series_x6xr55xk __initdata = {
 	/* FN lock (0x74E bit4) and Win-key/super-key lock (0x768/0x767) are
 	 * verified working on this machine (REPORT 4.9, 2026-08), enable them.
 	 * Fan boost (0x751 bit6) is offered by the OEM service on this machine
@@ -5037,12 +5037,12 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 	 * X6DR57TK / X6DR5xxKN 不在 DMI 字段中，故仍按 vendor+board 精确匹配；
 	 * 其它 MECHREVO 机型请另加自己的 descriptor 和条目。 */
 	{
-		.ident = "Mechrevo X6DR57TK (JIAOLONG Series)",
+		.ident = "MECHREVO JIAOLONG Series-X6xR55xK",
 		.matches = {
 			DMI_MATCH(DMI_SYS_VENDOR, "MECHREVO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "JIAOLONG Series-X6xR55xK"),
 		},
-		.driver_data = &x6dr57tk_descriptor,
+		.driver_data = &mechrevo_jiaolong_series_x6xr55xk,
 	},
 	{ }
 };

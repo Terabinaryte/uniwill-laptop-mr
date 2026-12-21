@@ -16,7 +16,8 @@ power limits, system switches).
 - Module renamed: `uniwill-laptop.ko` -> **`uniwill-laptop-mr.ko`**
   (load with `modprobe uniwill-laptop-mr` / `insmod uniwill-laptop-mr.ko`)
 - Driver names: `uniwill_acpi_mr` / `uniwill-wmi-mr` (avoid clashing with mainline)
-- Added DMI entry/descriptor for Mechrevo X6DR57TK (JIAOLONG Series, Uniwill ODM)
+- Added DMI entry/descriptor for Mechrevo JIAOLONG Series-X6xR55xK
+  (model X6DR57TK, Uniwill ODM)
   - Verified on-device (2026-08): vendor `MECHREVO` + board `JIAOLONG Series-X6xR55xK`;
     model code X6DR57TK, BIOS `X6DR5xxKN` N.1.49MRO58
     (sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series)
