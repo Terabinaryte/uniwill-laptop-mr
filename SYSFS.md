@@ -56,6 +56,12 @@ Once the daemon writes `power_limits` / `fan_tables`, those values take
 over and are kept across further `custom_mode` toggles (tracked with
 `data->pl_written` / `data->tables_written`, reset on module load).
 
+The EC zeroes PL1/PL2/PL4 (0x783-0x785) when custom mode is left, so the
+driver caches the last user-written `power_limits` triplet and restores it
+when custom mode is entered again. This is what lets a hotkey re-entry use
+the same values without a daemon round-trip. The fan tables, TCC and fan
+sensitivity are not cleared by the EC and remain in place.
+
 `platform_profile` also supports `custom` (same chain), but the legacy
 `/sys/firmware/acpi/platform_profile` interface rejects the string with
 EINVAL; the class device

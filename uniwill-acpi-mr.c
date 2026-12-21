@@ -513,9 +513,12 @@ struct uniwill_data {
 	struct notifier_block nb;
 	/* MR fork: have the userspace daemon written power limits / fan tables
 	 * since the last probe? Until it does, entering custom mode applies the
-	 * built-in safe defaults (PL 75/85/85 W + a mild default fan curve). */
+	 * built-in safe defaults (PL 75/85/85 W + a mild default fan curve).
+	 * The EC clears PL1/2/4 when custom mode is left, so keep the last
+	 * user-written values and restore them on the next custom-mode entry. */
 	bool pl_written;
 	bool tables_written;
+	u8 pl1, pl2, pl4;
 	struct mutex usb_c_power_priority_lock; /* Protects dependent bit write and state safe */
 	enum usb_c_power_priority_options last_usb_c_power_priority_option;
 };
@@ -554,10 +557,11 @@ MODULE_PARM_DESC(perf_on_battery, "Allow the performance profile while on batter
 
 /* MR fork: include the custom-mode level in the hotkey cycle
  * (quiet -> balanced -> performance -> custom). Disabled by default: the
- * userspace daemon must write the fan tables first, then enable this. */
+ * userspace daemon must write the power limits and fan tables first, then
+ * enable this. */
 static bool cycle_custom;
 module_param(cycle_custom, bool, 0644);
-MODULE_PARM_DESC(cycle_custom, "Include the custom-mode level in the hotkey cycle (enable only after the userspace daemon wrote the fan tables)\n");
+MODULE_PARM_DESC(cycle_custom, "Include the custom-mode level in the hotkey cycle (enable only after the userspace daemon wrote the power limits and fan tables)\n");
 
 /*
  * Contains device specific data like the feature bitmap since
@@ -1625,18 +1629,13 @@ static ssize_t power_limits_show(struct device *dev, struct device_attribute *at
 	return sysfs_emit(buf, "%u %u %u\n", spl, sppt, fppt);
 }
 
-static ssize_t power_limits_store(struct device *dev, struct device_attribute *attr,
-				  const char *buf, size_t count)
+/* Write and cache a user-requested SPL/SPPT/FPPT triplet. The EC zeroes
+ * 0x783-0x785 when custom mode is left, so the same helper is used to
+ * restore the last user values on the next custom-mode entry (REPORT 4.6). */
+static int uniwill_write_power_limits(struct uniwill_data *data,
+				      u8 spl, u8 sppt, u8 fppt)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int spl, sppt, fppt;
 	int ret;
-
-	ret = sscanf(buf, "%u %u %u", &spl, &sppt, &fppt);
-	if (ret != 3)
-		return -EINVAL;
-	if (spl > U8_MAX || sppt > U8_MAX || fppt > U8_MAX)
-		return -ERANGE;
 
 	ret = regmap_write(data->regmap, EC_ADDR_PL1_SETTING, spl);
 	if (ret < 0)
@@ -1660,6 +1659,28 @@ static ssize_t power_limits_store(struct device *dev, struct device_attribute *a
 			return ret;
 	}
 
+	return 0;
+}
+
+static ssize_t power_limits_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int spl, sppt, fppt;
+	int ret;
+
+	ret = sscanf(buf, "%u %u %u", &spl, &sppt, &fppt);
+	if (ret != 3)
+		return -EINVAL;
+	if (spl > U8_MAX || sppt > U8_MAX || fppt > U8_MAX)
+		return -ERANGE;
+
+	ret = uniwill_write_power_limits(data, spl, sppt, fppt);
+	if (ret < 0)
+		return ret;
+	data->pl1 = spl;
+	data->pl2 = sppt;
+	data->pl4 = fppt;
 	data->pl_written = true;
 
 	return count;
@@ -1930,28 +1951,21 @@ static const u8 uniwill_default_fan_tables[96] = {
 	0xFF, 0xFF, 200, /* ID15 */
 };
 
-/* Apply the built-in safe defaults: power limits 75/85/85 W (+ VRM limits
- * since PL1 >= 75, same rule as power_limits_store) and the default fan
- * tables. Only used when the daemon has not written its own values. */
+/* Apply custom-mode values: restore the last user-written power limits if
+ * present, otherwise the built-in safe defaults (75/85/85 W + VRM limits),
+ * and write the default fan tables if userspace has not provided any yet. */
 static int uniwill_custom_apply_defaults(struct uniwill_data *data)
 {
 	int ret;
 
 	if (!data->pl_written) {
-		ret = regmap_write(data->regmap, EC_ADDR_PL1_SETTING, 75);
+		ret = uniwill_write_power_limits(data, 75, 85, 85);
 		if (ret < 0)
 			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_PL2_SETTING, 85);
-		if (ret < 0)
-			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_PL4_SETTING, 85);
-		if (ret < 0)
-			return ret;
-		/* PL1 >= 75 W also raises the VRM current limits (REPORT 4.6.1). */
-		ret = regmap_write(data->regmap, EC_ADDR_VRM_SPL, 65);
-		if (ret < 0)
-			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_VRM_SPPT, 120);
+	} else {
+		/* The EC cleared these when custom mode was left; restore the
+		 * last user values before the EC starts using the custom PLs. */
+		ret = uniwill_write_power_limits(data, data->pl1, data->pl2, data->pl4);
 		if (ret < 0)
 			return ret;
 	}

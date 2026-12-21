@@ -97,6 +97,12 @@ defaults (PL 75/85/85 W + a mild default fan curve) until the userspace
 daemon writes its own `power_limits` / `fan_tables`; `echo 0` leaves
 custom mode and restores normal fan control.
 
+On re-entry the driver restores the last user-written power limits (the EC
+clears 0x783-0x785 when custom mode is left); fan tables, TCC and fan
+sensitivity stay in place. Once `power_limits` and `fan_tables` have been
+written, a hotkey cycle into custom mode does not need the daemon to
+re-apply them.
+
 Custom-mode primitives (the fan tables themselves are written by the userspace
 daemon; the driver only exposes the EC registers):
 
@@ -131,8 +137,9 @@ Performance hotkey (WMI event `0xB0`, the physical key next to the power button)
 - The driver cycles the profile itself (`quiet -> balanced -> performance`)
   and emits `KEY_F14` for userspace OSDs.
 - With `cycle_custom=1` the cycle becomes `quiet -> balanced -> performance ->
-  custom` (OEM order: 办公→均衡→狂暴→自定义). It starts disabled because the
-  userspace daemon must write the fan tables first:
+  custom` (OEM order: 办公→均衡→狂暴→自定义). It starts disabled because
+  userspace must have written the fan tables / power limits at least once;
+  after that the driver restores its cached values on every custom entry:
   ```
   sudo modprobe uniwill-laptop-mr cycle_custom=1     # or echo 1 > /sys/module/uniwill_laptop_mr/parameters/cycle_custom
   ```
