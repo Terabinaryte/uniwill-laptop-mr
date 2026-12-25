@@ -168,9 +168,10 @@
 #define EC_ADDR_LIGHTBAR_AC_CTRL	0x0748
 #define LIGHTBAR_APP_EXISTS		BIT(0)
 #define LIGHTBAR_POWER_SAVE		BIT(1)
-#define LIGHTBAR_S0_OFF			BIT(2)
-#define LIGHTBAR_S3_OFF			BIT(3)	// Breathing animation when suspended
-#define LIGHTBAR_WELCOME		BIT(7)	// Rainbow animation
+#define LIGHTBAR_S0_OFF			BIT(2)	/* Also disables animations */
+#define LIGHTBAR_S3_OFF			BIT(3)	/* No breathing animation when in s2ram */
+#define LIGHTBAR_MODERN_STANDBY_ON	BIT(6)	/* Breathing animation when in s2idle */
+#define LIGHTBAR_WELCOME		BIT(7)	/* Rainbow animation */
 
 #define EC_ADDR_LIGHTBAR_AC_RED		0x0749
 
@@ -385,7 +386,7 @@
 #define EC_ADDR_ADAPTER_WATT		0x049F
 #define ADAPTER_WATT_MASK		GENMASK(6, 3)
 
-/* Same bits as EC_ADDR_LIGHTBAR_AC_CTRL except LIGHTBAR_S3_OFF */
+/* Same bits as EC_ADDR_LIGHTBAR_AC_CTRL except LIGHTBAR_S3_OFF and LIGHTBAR_MODERN_STANDBY_ON */
 #define EC_ADDR_LIGHTBAR_BAT_CTRL	0x07E2
 
 #define EC_ADDR_LIGHTBAR_BAT_RED	0x07E3
@@ -490,7 +491,7 @@ struct uniwill_data {
 	struct mutex super_key_lock;	/* Protects the toggling of the super key lock state */
 	struct list_head batteries;
 	struct mutex led_lock;		/* Protects writes to the lightbar registers */
-	u8 lightbar_max_brightness;
+	u8 lightbar_max_intensity;
 	struct led_classdev_mc led_mc_cdev;
 	struct mc_subled led_mc_subled_info[LED_CHANNELS];
 	bool kbd_led_single_color;
@@ -510,11 +511,19 @@ struct uniwill_data {
 	struct input_dev *input_device;
 	struct device *profile_dev;	/* platform profile class device (MR fork) */
 	struct notifier_block nb;
-	/* MR fork: have the userspace daemon written power limits / fan tables
-	 * since the last probe? Until it does, entering custom mode applies the
-	 * built-in safe defaults (PL 75/85/85 W + a mild default fan curve). */
-	bool pl_written;
-	bool tables_written;
+	/* MR fork: cached custom-mode values. The sysfs attributes below return
+	 * these caches instead of reading the EC: the EC clears PL1/2/4 when
+	 * custom mode is left, and the values are only applied while custom
+	 * mode is active. pl_valid/tables_valid are set once the cache contains
+	 * values that were actually written to the EC.
+	 */
+	bool pl_valid;
+	bool tables_valid;
+	u8 pl1, pl2, pl4;
+	u8 tcc_offset;		/* raw 0x786 value, bit7 = enable */
+	u8 fan_sensitivity;	/* raw 0x787 value, bit7 = enable */
+	u8 fan_tables[96];	/* cached raw 0xF00-0xF5F register image */
+	struct mutex custom_lock; /* Protects cached custom-mode values */
 	struct mutex usb_c_power_priority_lock; /* Protects dependent bit write and state safe */
 	enum usb_c_power_priority_options last_usb_c_power_priority_option;
 };
@@ -528,7 +537,7 @@ struct uniwill_device_descriptor {
 	unsigned int features;
 	bool kbd_led_single_color;
 	u8 kbd_led_max_brightness;
-	u8 lightbar_max_brightness;
+	u8 lightbar_max_intensity;
 	/* Executed during driver probing */
 	int (*probe)(struct uniwill_data *data);
 };
@@ -553,10 +562,11 @@ MODULE_PARM_DESC(perf_on_battery, "Allow the performance profile while on batter
 
 /* MR fork: include the custom-mode level in the hotkey cycle
  * (quiet -> balanced -> performance -> custom). Disabled by default: the
- * userspace daemon must write the fan tables first, then enable this. */
+ * userspace daemon must write the power limits and fan tables first, then
+ * enable this. */
 static bool cycle_custom;
 module_param(cycle_custom, bool, 0644);
-MODULE_PARM_DESC(cycle_custom, "Include the custom-mode level in the hotkey cycle (enable only after the userspace daemon wrote the fan tables)\n");
+MODULE_PARM_DESC(cycle_custom, "Include the custom-mode level in the hotkey cycle (enable only after the userspace daemon wrote the power limits and fan tables)\n");
 
 /*
  * Contains device specific data like the feature bitmap since
@@ -788,6 +798,7 @@ static bool uniwill_readable_reg(struct device *dev, unsigned int reg)
 	case EC_ADDR_BIOS_OEM:
 	case EC_ADDR_PWM_1:
 	case EC_ADDR_PWM_2:
+	case EC_ADDR_SUPPORT_1:
 	case EC_ADDR_SUPPORT_2:
 	case EC_ADDR_TRIGGER:
 	case EC_ADDR_SWITCH_STATUS:
@@ -843,6 +854,7 @@ static bool uniwill_volatile_reg(struct device *dev, unsigned int reg)
 	case EC_ADDR_BIOS_OEM:
 	case EC_ADDR_PWM_1:
 	case EC_ADDR_PWM_2:
+	case EC_ADDR_SUPPORT_1:
 	case EC_ADDR_SUPPORT_2:
 	case EC_ADDR_TRIGGER:
 	case EC_ADDR_SWITCH_STATUS:
@@ -1111,51 +1123,6 @@ static ssize_t copilot_key_toggle_enable_store(struct device *dev, struct device
 static DEVICE_ATTR_RW(copilot_key_toggle_enable);
 
 
-static ssize_t rainbow_animation_store(struct device *dev, struct device_attribute *attr,
-				       const char *buf, size_t count)
-{
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int value;
-	bool enable;
-	int ret;
-
-	ret = kstrtobool(buf, &enable);
-	if (ret < 0)
-		return ret;
-
-	if (enable)
-		value = LIGHTBAR_WELCOME;
-	else
-		value = 0;
-
-	guard(mutex)(&data->led_lock);
-
-	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL, LIGHTBAR_WELCOME, value);
-	if (ret < 0)
-		return ret;
-
-	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_BAT_CTRL, LIGHTBAR_WELCOME, value);
-	if (ret < 0)
-		return ret;
-
-	return count;
-}
-
-static ssize_t rainbow_animation_show(struct device *dev, struct device_attribute *attr, char *buf)
-{
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int value;
-	int ret;
-
-	ret = regmap_read(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL, &value);
-	if (ret < 0)
-		return ret;
-
-	return sysfs_emit(buf, "%d\n", !!(value & LIGHTBAR_WELCOME));
-}
-
-static DEVICE_ATTR_RW(rainbow_animation);
-
 static ssize_t breathing_in_suspend_store(struct device *dev, struct device_attribute *attr,
 					  const char *buf, size_t count)
 {
@@ -1169,12 +1136,13 @@ static ssize_t breathing_in_suspend_store(struct device *dev, struct device_attr
 		return ret;
 
 	if (enable)
-		value = 0;
+		value = LIGHTBAR_MODERN_STANDBY_ON;
 	else
 		value = LIGHTBAR_S3_OFF;
 
 	/* We only access a single register here, so we do not need to use data->led_lock */
-	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL, LIGHTBAR_S3_OFF, value);
+	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL,
+				 LIGHTBAR_S3_OFF | LIGHTBAR_MODERN_STANDBY_ON, value);
 	if (ret < 0)
 		return ret;
 
@@ -1192,6 +1160,10 @@ static ssize_t breathing_in_suspend_show(struct device *dev, struct device_attri
 	if (ret < 0)
 		return ret;
 
+	/*
+	 * We only test LIGHTBAR_S3_OFF here, because LIGHTBAR_MODERN_STANDBY_ON
+	 * should have the exact opposite value.
+	 */
 	return sysfs_emit(buf, "%d\n", !(value & LIGHTBAR_S3_OFF));
 }
 
@@ -1361,19 +1333,22 @@ static int uniwill_profile_get(struct device *dev, enum platform_profile_option 
 /* MR fork: enter custom mode = master switch (0x706=0x41) + EC flag
  * (0x726 bit7) + light (0x727 bit6) + independent fan control (0x7C5 bit7)
  * + fan-table control (0x7C6 bit2) (measured 2026-08, REPORT 4.6.1;
- * SetCustomModetoEC/SetEcFanControlRespective IL). Then apply the built-in
- * safe defaults until the userspace daemon overwrites them.
+ * SetCustomModetoEC/SetEcFanControlRespective IL). Then apply the cached
+ * custom-mode settings (the built-in safe defaults until the userspace daemon
+ * writes its own values).
  *
  * Order matters for the mode LED: the 0x751 mode byte must be set to the
  * custom base value (0x00, same as balanced) *before* the custom light bit
  * (0x727 bit6) is raised, otherwise the LED briefly shows the previous
  * mode's color (REPORT 4.6.1: custom mode keeps 0x751 at its base 0x00;
  * Windows ApplyEcFanTable.cs writes 0x751 first, then the flags). */
-static int uniwill_custom_apply_defaults(struct uniwill_data *data);
+static int uniwill_custom_apply_settings(struct uniwill_data *data);
 static int uniwill_custom_enter(struct uniwill_data *data)
 {
 	unsigned int cur;
 	int ret;
+
+	guard(mutex)(&data->custom_lock);
 
 	/* Custom base value: 0x00, preserving the independent FanBoost bit
 	 * (0x40) — same as the OEM service (REPORT 4.6.1, ApplyEcFanTable.cs). */
@@ -1400,7 +1375,7 @@ static int uniwill_custom_enter(struct uniwill_data *data)
 	if (ret < 0)
 		return ret;
 
-	return uniwill_custom_apply_defaults(data);
+	return uniwill_custom_apply_settings(data);
 }
 
 /* MR fork: leave custom mode = clear the flag, the light, the independent
@@ -1408,6 +1383,8 @@ static int uniwill_custom_enter(struct uniwill_data *data)
 static int uniwill_custom_leave(struct uniwill_data *data)
 {
 	int ret;
+
+	guard(mutex)(&data->custom_lock);
 
 	ret = regmap_clear_bits(data->regmap, EC_ADDR_OEM_9, EC_CUSTOM_MODE_ENABLE);
 	if (ret < 0)
@@ -1642,38 +1619,25 @@ static ssize_t fan_boost_store(struct device *dev, struct device_attribute *attr
 static DEVICE_ATTR_RW(fan_boost);
 
 /* MR fork: power-limit primitives (measured 2026-08, REPORT 4.6.1).
- * 0x783/0x784/0x785 hold SPL/SPPT/FPPT in watts, no conversion. */
+ * 0x783/0x784/0x785 hold SPL/SPPT/FPPT in watts, no conversion. The sysfs
+ * show path returns the cached triplet.
+ */
 static ssize_t power_limits_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int spl, sppt, fppt;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_PL1_SETTING, &spl);
-	if (ret < 0)
-		return ret;
-	ret = regmap_read(data->regmap, EC_ADDR_PL2_SETTING, &sppt);
-	if (ret < 0)
-		return ret;
-	ret = regmap_read(data->regmap, EC_ADDR_PL4_SETTING, &fppt);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
 
-	return sysfs_emit(buf, "%u %u %u\n", spl, sppt, fppt);
+	return sysfs_emit(buf, "%u %u %u\n", data->pl1, data->pl2, data->pl4);
 }
 
-static ssize_t power_limits_store(struct device *dev, struct device_attribute *attr,
-				  const char *buf, size_t count)
+/* Write and cache a user-requested SPL/SPPT/FPPT triplet. The EC zeroes
+ * 0x783-0x785 when custom mode is left, so the same helper is used to
+ * restore the last user values on the next custom-mode entry (REPORT 4.6). */
+static int uniwill_write_power_limits(struct uniwill_data *data,
+				      u8 spl, u8 sppt, u8 fppt)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int spl, sppt, fppt;
 	int ret;
-
-	ret = sscanf(buf, "%u %u %u", &spl, &sppt, &fppt);
-	if (ret != 3)
-		return -EINVAL;
-	if (spl > U8_MAX || sppt > U8_MAX || fppt > U8_MAX)
-		return -ERANGE;
 
 	ret = regmap_write(data->regmap, EC_ADDR_PL1_SETTING, spl);
 	if (ret < 0)
@@ -1697,7 +1661,32 @@ static ssize_t power_limits_store(struct device *dev, struct device_attribute *a
 			return ret;
 	}
 
-	data->pl_written = true;
+	return 0;
+}
+
+static ssize_t power_limits_store(struct device *dev, struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	unsigned int spl, sppt, fppt;
+	int ret;
+
+	ret = sscanf(buf, "%u %u %u", &spl, &sppt, &fppt);
+	if (ret != 3)
+		return -EINVAL;
+	if (spl > U8_MAX || sppt > U8_MAX || fppt > U8_MAX)
+		return -ERANGE;
+
+	guard(mutex)(&data->custom_lock);
+
+	ret = uniwill_write_power_limits(data, spl, sppt, fppt);
+	if (ret < 0)
+		return ret;
+
+	data->pl1 = spl;
+	data->pl2 = sppt;
+	data->pl4 = fppt;
+	data->pl_valid = true;
 
 	return count;
 }
@@ -1705,16 +1694,16 @@ static DEVICE_ATTR_RW(power_limits);
 
 /* MR fork: TCC target temperature (0x786) in degrees Celsius, bit7 = enable
  * (measured 2026-08: TJ Max 94 -> 0xDE = 94|0x80; "offset" is a misnomer).
- * Writing 0 disables the TCC limit. */
+ * Writing 0 disables the TCC limit. The show path uses the cached value.
+ */
 static ssize_t tcc_offset_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_FAN_DEFAULT, &value);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
+
+	value = data->tcc_offset;
 
 	if (!(value & 0x80))
 		return sysfs_emit(buf, "off\n");
@@ -1735,28 +1724,32 @@ static ssize_t tcc_offset_store(struct device *dev, struct device_attribute *att
 	if (target > 0x7F)
 		return -ERANGE;
 
+	guard(mutex)(&data->custom_lock);
+
 	/* Must return count, not the regmap result (0) — kernfs treats a short
 	 * write as "failed to write whole buffer" and echo/tee hang. */
 	ret = regmap_write(data->regmap, EC_ADDR_FAN_DEFAULT, target ? (target | 0x80) : 0);
 	if (ret < 0)
 		return ret;
+	data->tcc_offset = target ? (target | 0x80) : 0;
 	return count;
 }
 static DEVICE_ATTR_RW(tcc_offset);
 
 /* MR fork: fan switching speed / sensitivity (0x787). Each unit is 100 ms of
  * settling between steps of the fan duty curve; bit7 enables the smoothing.
- * Writing 0 disables it (OEM safe state). Mirrors the TCC register layout. */
+ * Writing 0 disables it (OEM safe state). Mirrors the TCC register layout;
+ * the show path uses the cached value.
+ */
 static ssize_t fan_sensitivity_show(struct device *dev, struct device_attribute *attr,
 				    char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, &value);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
+
+	value = data->fan_sensitivity;
 
 	if (!(value & FAN_SWITCH_SPEED_ENABLE))
 		return sysfs_emit(buf, "off\n");
@@ -1771,24 +1764,26 @@ static ssize_t fan_sensitivity_store(struct device *dev, struct device_attribute
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int ms;
+	u8 regval;
 	int ret;
 
 	ret = kstrtouint(buf, 10, &ms);
 	if (ret < 0)
 		return ret;
 	if (ms == 0) {
-		ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, 0);
-		if (ret < 0)
-			return ret;
-		return count;
+		regval = 0;
+	} else {
+		if (ms % 100 || ms / 100 > FAN_SWITCH_SPEED_MASK)
+			return -EINVAL;
+		regval = (u8)(ms / 100) | FAN_SWITCH_SPEED_ENABLE;
 	}
-	if (ms % 100 || ms / 100 > FAN_SWITCH_SPEED_MASK)
-		return -EINVAL;
 
-	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED,
-			   (u8)(ms / 100) | FAN_SWITCH_SPEED_ENABLE);
+	guard(mutex)(&data->custom_lock);
+
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, regval);
 	if (ret < 0)
 		return ret;
+	data->fan_sensitivity = regval;
 	return count;
 }
 static DEVICE_ATTR_RW(fan_sensitivity);
@@ -1803,7 +1798,8 @@ static DEVICE_ATTR_RW(fan_sensitivity);
  * 48 = CPU points repeated as up/down/duty*16, the last 48 = GPU points.
  * 0x7C6 bit2 (table control) is cleared first, then the whole 0xF00-0xF5F
  * region is zeroed, then the tables are written and the control bit is set
- * again. */
+ * again. The show path returns the cached raw 0xF00-0xF5F image.
+ */
 static int uniwill_parse_u8_list(const char *buf, u8 *out, size_t expect)
 {
 	size_t n = 0;
@@ -1853,44 +1849,42 @@ static int uniwill_write_fan_table(struct uniwill_data *data, const u8 *tbl, boo
 	return 0;
 }
 
-static ssize_t fan_tables_show(struct device *dev, struct device_attribute *attr, char *buf)
+/* Convert the 48-value (up, down, duty) list for one fan into the 48-byte
+ * register window layout used by the EC. This mirrors uniwill_write_fan_table()
+ * so the cache holds exactly the image the driver writes.
+ */
+static void uniwill_pack_fan_table(const u8 *tbl, u8 *regs)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	char *p = buf;
-	char *end = buf + PAGE_SIZE;
-	unsigned int value;
-	int ret, i;
+	int i;
 
-	for (i = 0; i < 0x60; i++) {
-		ret = regmap_read(data->regmap, EC_ADDR_CPU_TEMP_END_TABLE + i, &value);
-		if (ret < 0)
-			return ret;
-		if (p >= end - 8)
-			return -E2BIG;
-		p += scnprintf(p, end - p, "%u ", value);
-	}
-
-	return p - buf;
+	memset(regs, 0, 48);
+	for (i = 0; i < 15; i++)
+		regs[i] = tbl[(i + 1) * 3];
+	regs[15] = 0xFF;
+	for (i = 0; i < 15; i++)
+		regs[16 + 1 + i] = tbl[i * 3 + 1];
+	for (i = 0; i < 16; i++)
+		regs[32 + i] = tbl[i * 3 + 2];
 }
 
-static ssize_t fan_tables_store(struct device *dev, struct device_attribute *attr,
-				const char *buf, size_t count)
+static void uniwill_pack_fan_tables(const u8 *tbl, u8 *regs)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	u8 values[96];
+	uniwill_pack_fan_table(tbl, regs);
+	uniwill_pack_fan_table(tbl + 48, regs + 48);
+}
+
+/* Full write sequence (same as the OEM SetFanTable, REPORT 4.6.1):
+ * 1. enable independent CPU/GPU fan control (0x7C5 bit7) — without it
+ *    the EC ignores the tables entirely;
+ * 2. disable table control (0x7C6 bit2);
+ * 3. zero the whole 0xF00-0xF5F region;
+ * 4. write both tables;
+ * 5. re-enable table control.
+ */
+static int uniwill_write_fan_tables(struct uniwill_data *data, const u8 *tbl)
+{
 	int ret, i;
 
-	ret = uniwill_parse_u8_list(buf, values, ARRAY_SIZE(values));
-	if (ret < 0)
-		return ret;
-
-	/* Full write sequence (same as the OEM SetFanTable, REPORT 4.6.1):
-	 * 1. enable independent CPU/GPU fan control (0x7C5 bit7) — without it
-	 *    the EC ignores the tables entirely;
-	 * 2. disable table control (0x7C6 bit2);
-	 * 3. zero the whole 0xF00-0xF5F region;
-	 * 4. write both tables;
-	 * 5. re-enable table control. */
 	ret = regmap_set_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, SPLIT_TABLES);
 	if (ret < 0)
 		return ret;
@@ -1905,27 +1899,62 @@ static ssize_t fan_tables_store(struct device *dev, struct device_attribute *att
 			return ret;
 	}
 
-	ret = uniwill_write_fan_table(data, values, true);
+	ret = uniwill_write_fan_table(data, tbl, true);
 	if (ret < 0)
 		return ret;
-	ret = uniwill_write_fan_table(data, values + 48, false);
-	if (ret < 0)
-		return ret;
-
-	ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
+	ret = uniwill_write_fan_table(data, tbl + 48, false);
 	if (ret < 0)
 		return ret;
 
-	data->tables_written = true;
+	return regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
+}
+
+static ssize_t fan_tables_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	char *p = buf;
+	char *end = buf + PAGE_SIZE;
+	int i;
+
+	guard(mutex)(&data->custom_lock);
+
+	for (i = 0; i < 0x60; i++) {
+		if (p >= end - 8)
+			return -E2BIG;
+		p += scnprintf(p, end - p, "%u ", data->fan_tables[i]);
+	}
+
+	return p - buf;
+}
+
+static ssize_t fan_tables_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	u8 values[96];
+	int ret;
+
+	ret = uniwill_parse_u8_list(buf, values, ARRAY_SIZE(values));
+	if (ret < 0)
+		return ret;
+
+	guard(mutex)(&data->custom_lock);
+
+	ret = uniwill_write_fan_tables(data, values);
+	if (ret < 0)
+		return ret;
+
+	uniwill_pack_fan_tables(values, data->fan_tables);
+	data->tables_valid = true;
 
 	return count;
 }
 static DEVICE_ATTR_RW(fan_tables);
 
 /* MR fork: built-in safe defaults for custom mode, applied when the
- * userspace daemon has not written its own values yet (data->pl_written /
- * data->tables_written). Interleaved (up, down, duty) x 16 per fan, CPU
- * then GPU, same format as fan_tables_store (REPORT 4.6.1).
+ * userspace daemon has not written its own values yet. Interleaved (up, down,
+ * duty) x 16 per fan, CPU then GPU, same format as fan_tables_store
+ * (REPORT 4.6.1).
  *
  * Default curve: fan starts ramping at ~50 C and reaches 100 % at ~75 C;
  * GPU tracks a few degrees lower. Duty is the raw register value (0-200,
@@ -1967,56 +1996,76 @@ static const u8 uniwill_default_fan_tables[96] = {
 	0xFF, 0xFF, 200, /* ID15 */
 };
 
-/* Apply the built-in safe defaults: power limits 75/85/85 W (+ VRM limits
- * since PL1 >= 75, same rule as power_limits_store) and the default fan
- * tables. Only used when the daemon has not written its own values. */
-static int uniwill_custom_apply_defaults(struct uniwill_data *data)
+/* The EC keeps TCC and fan-sensitivity settings across custom-mode exits, so
+ * their caches are seeded from the registers at probe time. Power limits and
+ * fan tables start out unset and are filled from the built-in defaults on
+ * the first custom-mode entry, or by userspace writes.
+ */
+static int uniwill_custom_cache_init(struct uniwill_data *data)
 {
+	unsigned int value;
 	int ret;
 
-	if (!data->pl_written) {
-		ret = regmap_write(data->regmap, EC_ADDR_PL1_SETTING, 75);
-		if (ret < 0)
-			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_PL2_SETTING, 85);
-		if (ret < 0)
-			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_PL4_SETTING, 85);
-		if (ret < 0)
-			return ret;
-		/* PL1 >= 75 W also raises the VRM current limits (REPORT 4.6.1). */
-		ret = regmap_write(data->regmap, EC_ADDR_VRM_SPL, 65);
-		if (ret < 0)
-			return ret;
-		ret = regmap_write(data->regmap, EC_ADDR_VRM_SPPT, 120);
-		if (ret < 0)
-			return ret;
+	if (!uniwill_device_supports(data, UNIWILL_FEATURE_PLATFORM_PROFILE))
+		return 0;
+
+	guard(mutex)(&data->custom_lock);
+
+	ret = regmap_read(data->regmap, EC_ADDR_FAN_DEFAULT, &value);
+	if (ret < 0)
+		return ret;
+	data->tcc_offset = value;
+
+	ret = regmap_read(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, &value);
+	if (ret < 0)
+		return ret;
+	data->fan_sensitivity = value;
+
+	return 0;
+}
+
+/* Apply the cached custom-mode settings. The EC clears PL1/2/4 when custom
+ * mode is left, so they are always written here; TCC and fan sensitivity are
+ * written as well so the cache stays authoritative. The fan table only needs
+ * to be written once, or after userspace changed it, because the EC keeps it
+ * across custom-mode exits.
+ */
+static int uniwill_custom_apply_settings(struct uniwill_data *data)
+{
+	u8 pl1 = data->pl1;
+	u8 pl2 = data->pl2;
+	u8 pl4 = data->pl4;
+	int ret;
+
+	if (!data->pl_valid) {
+		pl1 = 75;
+		pl2 = 85;
+		pl4 = 85;
 	}
 
-	if (!data->tables_written) {
-		/* Same write sequence as fan_tables_store: independent fan
-		 * control -> clear table control -> zero region -> write both
-		 * tables -> set table control. */
-		ret = regmap_set_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, SPLIT_TABLES);
+	ret = uniwill_write_power_limits(data, pl1, pl2, pl4);
+	if (ret < 0)
+		return ret;
+	if (!data->pl_valid) {
+		data->pl1 = pl1;
+		data->pl2 = pl2;
+		data->pl4 = pl4;
+		data->pl_valid = true;
+	}
+
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_DEFAULT, data->tcc_offset);
+	if (ret < 0)
+		return ret;
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, data->fan_sensitivity);
+	if (ret < 0)
+		return ret;
+
+	if (!data->tables_valid) {
+		ret = uniwill_write_fan_tables(data, uniwill_default_fan_tables);
 		if (ret < 0)
 			return ret;
-		ret = regmap_clear_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
-		if (ret < 0)
-			return ret;
-		for (int i = 0; i < 0x60; i++) {
-			ret = regmap_write(data->regmap, EC_ADDR_CPU_TEMP_END_TABLE + i, 0);
-			if (ret < 0)
-				return ret;
-		}
-		ret = uniwill_write_fan_table(data, uniwill_default_fan_tables, true);
-		if (ret < 0)
-			return ret;
-		ret = uniwill_write_fan_table(data, uniwill_default_fan_tables + 48, false);
-		if (ret < 0)
-			return ret;
-		ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
-		if (ret < 0)
-			return ret;
+		uniwill_pack_fan_tables(uniwill_default_fan_tables, data->fan_tables);
+		data->tables_valid = true;
 	}
 
 	return 0;
@@ -2024,8 +2073,9 @@ static int uniwill_custom_apply_defaults(struct uniwill_data *data)
 
 /* MR fork: custom-mode switch, on the same shelf as the super-key toggle.
  * echo 1 > custom_mode enters the full custom chain (master switch, flags,
- * independent fan control, table control) and applies the built-in defaults
- * until the userspace daemon writes its own power limits / fan tables.
+ * independent fan control, table control) and applies the cached custom-mode
+ * settings, using the built-in defaults until userspace writes its own power
+ * limits / fan tables.
  * echo 0 > custom_mode leaves custom mode and restores the normal fan
  * behavior (REPORT 4.6.1). */
 static ssize_t custom_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -2556,7 +2606,6 @@ static struct attribute *uniwill_attrs[] = {
 	&dev_attr_kbd_effect.attr,
 	&dev_attr_kbd_breath.attr,
 	/* Lightbar-related */
-	&dev_attr_rainbow_animation.attr,
 	&dev_attr_breathing_in_suspend.attr,
 	/* Power-management-related */
 	&dev_attr_ctgp_offset.attr,
@@ -2604,8 +2653,7 @@ static umode_t uniwill_attr_is_visible(struct kobject *kobj, struct attribute *a
 			return attr->mode;
 	}
 
-	if (attr == &dev_attr_rainbow_animation.attr ||
-	    attr == &dev_attr_breathing_in_suspend.attr) {
+	if (attr == &dev_attr_breathing_in_suspend.attr) {
 		if (uniwill_device_supports(data, UNIWILL_FEATURE_LIGHTBAR))
 			return attr->mode;
 	}
@@ -2861,20 +2909,16 @@ static int uniwill_led_brightness_set(struct led_classdev *led_cdev, enum led_br
 	unsigned int value;
 	int ret;
 
-	ret = led_mc_calc_color_components(led_mc_cdev, brightness);
-	if (ret < 0)
-		return ret;
-
 	guard(mutex)(&data->led_lock);
 
 	for (int i = 0; i < LED_CHANNELS; i++) {
-		/* Prevent the brightness values from overflowing */
-		value = min(data->lightbar_max_brightness, data->led_mc_subled_info[i].brightness);
-		ret = regmap_write(data->regmap, uniwill_led_channel_to_ac_reg[i], value);
+		ret = regmap_write(data->regmap, uniwill_led_channel_to_ac_reg[i],
+				   data->led_mc_subled_info[i].intensity);
 		if (ret < 0)
 			return ret;
 
-		ret = regmap_write(data->regmap, uniwill_led_channel_to_bat_reg[i], value);
+		ret = regmap_write(data->regmap, uniwill_led_channel_to_bat_reg[i],
+				   data->led_mc_subled_info[i].intensity);
 		if (ret < 0)
 			return ret;
 	}
@@ -2891,13 +2935,67 @@ static int uniwill_led_brightness_set(struct led_classdev *led_cdev, enum led_br
 	return regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_BAT_CTRL, LIGHTBAR_S0_OFF, value);
 }
 
-#define LIGHTBAR_MASK	(LIGHTBAR_APP_EXISTS | LIGHTBAR_S0_OFF | LIGHTBAR_S3_OFF | LIGHTBAR_WELCOME)
+static int uniwill_led_hw_control_set(struct led_classdev *led_cdev, unsigned long flags)
+{
+	struct led_classdev_mc *led_mc_cdev = lcdev_to_mccdev(led_cdev);
+	struct uniwill_data *data = container_of(led_mc_cdev, struct uniwill_data, led_mc_cdev);
+	unsigned int value;
+	int ret;
+
+	guard(mutex)(&data->led_lock);
+
+	if (flags)
+		value = LIGHTBAR_WELCOME;
+	else
+		value = LIGHTBAR_S0_OFF;
+
+	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL,
+				 LIGHTBAR_S0_OFF | LIGHTBAR_WELCOME, value);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_BAT_CTRL,
+				 LIGHTBAR_S0_OFF | LIGHTBAR_WELCOME, value);
+	if (ret < 0)
+		return ret;
+
+	/* The LED is always on during hw control */
+	led_cdev->brightness = flags;
+
+	return 0;
+}
+
+static int uniwill_lightbar_trigger_activate(struct led_classdev *led_cdev)
+{
+	return led_cdev->hw_control_set(led_cdev, 1);
+}
+
+static void uniwill_lightbar_trigger_deactivate(struct led_classdev *led_cdev)
+{
+	int ret;
+
+	ret = led_cdev->hw_control_set(led_cdev, 0);
+	if (ret < 0)
+		dev_err(led_cdev->dev, "Failed to stop rainbow animation: %d\n", ret);
+}
+
+static struct led_hw_trigger_type uniwill_lightbar_trigger_type;
+
+static struct led_trigger uniwill_lightbar_trigger = {
+	.name = "uniwill-rainbow",
+	.activate = uniwill_lightbar_trigger_activate,
+	.deactivate = uniwill_lightbar_trigger_deactivate,
+	.trigger_type = &uniwill_lightbar_trigger_type,
+};
+
+#define LIGHTBAR_MASK	(LIGHTBAR_APP_EXISTS | LIGHTBAR_S0_OFF | LIGHTBAR_S3_OFF | \
+			 LIGHTBAR_MODERN_STANDBY_ON | LIGHTBAR_WELCOME)
 
 static int uniwill_led_init(struct uniwill_data *data)
 {
 	struct led_init_data init_data = {
 		.devicename = DRIVER_NAME,
-		.default_label = "multicolor:" LED_FUNCTION_STATUS,
+		.default_label = "rgb:" LED_FUNCTION_STATUS,
 		.devname_mandatory = true,
 	};
 	unsigned int color_indices[3] = {
@@ -2924,6 +3022,11 @@ static int uniwill_led_init(struct uniwill_data *data)
 		return ret;
 
 	value |= LIGHTBAR_APP_EXISTS;
+	if (value & LIGHTBAR_S3_OFF)
+		value &= ~LIGHTBAR_MODERN_STANDBY_ON;
+	else
+		value |= LIGHTBAR_MODERN_STANDBY_ON;
+
 	ret = regmap_write(data->regmap, EC_ADDR_LIGHTBAR_AC_CTRL, value);
 	if (ret < 0)
 		return ret;
@@ -2933,19 +3036,26 @@ static int uniwill_led_init(struct uniwill_data *data)
 	 * running on battery power.
 	 */
 	value |= LIGHTBAR_S3_OFF;
+	value &= ~LIGHTBAR_MODERN_STANDBY_ON;
 	ret = regmap_update_bits(data->regmap, EC_ADDR_LIGHTBAR_BAT_CTRL, LIGHTBAR_MASK, value);
 	if (ret < 0)
 		return ret;
 
-	data->led_mc_cdev.led_cdev.color = LED_COLOR_ID_MULTI;
-	data->led_mc_cdev.led_cdev.max_brightness = data->lightbar_max_brightness;
+	data->led_mc_cdev.led_cdev.color = LED_COLOR_ID_RGB;
+	data->led_mc_cdev.led_cdev.max_brightness = 1;
 	data->led_mc_cdev.led_cdev.flags = LED_REJECT_NAME_CONFLICT;
 	data->led_mc_cdev.led_cdev.brightness_set_blocking = uniwill_led_brightness_set;
+	data->led_mc_cdev.led_cdev.trigger_type = &uniwill_lightbar_trigger_type;
+	data->led_mc_cdev.led_cdev.hw_control_trigger = uniwill_lightbar_trigger.name;
+	data->led_mc_cdev.led_cdev.hw_control_set = uniwill_led_hw_control_set;
 
 	if (value & LIGHTBAR_S0_OFF)
 		data->led_mc_cdev.led_cdev.brightness = 0;
 	else
-		data->led_mc_cdev.led_cdev.brightness = data->lightbar_max_brightness;
+		data->led_mc_cdev.led_cdev.brightness = 1;
+
+	if (value & LIGHTBAR_WELCOME)
+		data->led_mc_cdev.led_cdev.default_trigger = uniwill_lightbar_trigger.name;
 
 	for (int i = 0; i < LED_CHANNELS; i++) {
 		data->led_mc_subled_info[i].color_index = color_indices[i];
@@ -2956,9 +3066,9 @@ static int uniwill_led_init(struct uniwill_data *data)
 
 		/*
 		 * Make sure that the initial intensity value is not greater than
-		 * the maximum brightness.
+		 * the maximum intensity.
 		 */
-		value = min(data->lightbar_max_brightness, value);
+		value = min(data->lightbar_max_intensity, value);
 		ret = regmap_write(data->regmap, uniwill_led_channel_to_ac_reg[i], value);
 		if (ret < 0)
 			return ret;
@@ -2968,6 +3078,7 @@ static int uniwill_led_init(struct uniwill_data *data)
 			return ret;
 
 		data->led_mc_subled_info[i].intensity = value;
+		data->led_mc_subled_info[i].max_intensity = data->lightbar_max_intensity;
 		data->led_mc_subled_info[i].channel = i;
 	}
 
@@ -2982,6 +3093,32 @@ static int uniwill_notify_kbd_led(struct uniwill_data *data, int brightness)
 {
 	struct led_classdev *led_cdev;
 	int ret;
+
+	/*
+	 * The devices with 3 brightness level keyboards send
+	 * UNIWILL_OSD_KB_LED_LEVEL0, UNIWILL_OSD_KB_LED_LEVEL2, and
+	 * UNIWILL_OSD_KB_LED_LEVEL4 which need to be mapped to 0, 1, and 2.
+	 */
+	switch (data->kbd_led_max_brightness) {
+	case 4:
+		break;
+	case 2:
+		switch (brightness) {
+		case 0:
+			break;
+		case 2:
+			brightness = 1;
+			break;
+		case 4:
+			brightness = 2;
+			break;
+		default:
+			return -EINVAL;
+		}
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	if (data->kbd_led_single_color)
 		led_cdev = &data->kbd_led_cdev;
@@ -3057,7 +3194,7 @@ static int uniwill_kbd_led_mc_brightness_set(struct led_classdev *led_cdev,
 
 	/*
 	 * The EC interprets a RGB value of 0x000000 as a command to restore
-	 * the device-specfic default RGB value. Work around this by writing
+	 * the device-specific default RGB value. Work around this by writing
 	 * a RGB value of 0x010101 (faint white) instead.
 	 */
 	if (data->kbd_led_mc_subled_info[0].intensity == 0 &&
@@ -3112,7 +3249,7 @@ static int uniwill_rgb_kbd_led_init(struct uniwill_data *data)
 		LED_COLOR_ID_BLUE,
 	};
 	struct led_init_data init_data = {
-		.default_label = "multicolor:" LED_FUNCTION_KBD_BACKLIGHT,
+		.default_label = "rgb:" LED_FUNCTION_KBD_BACKLIGHT,
 		.devicename = DRIVER_NAME,
 		.devname_mandatory = true,
 	};
@@ -3173,7 +3310,7 @@ static int uniwill_rgb_kbd_led_init(struct uniwill_data *data)
 		return ret;
 
 	data->kbd_led_mc_cdev.led_cdev.max_brightness = data->kbd_led_max_brightness;
-	data->kbd_led_mc_cdev.led_cdev.color = LED_COLOR_ID_MULTI;
+	data->kbd_led_mc_cdev.led_cdev.color = LED_COLOR_ID_RGB;
 	data->kbd_led_mc_cdev.led_cdev.flags = LED_BRIGHT_HW_CHANGED | LED_REJECT_NAME_CONFLICT;
 	data->kbd_led_mc_cdev.led_cdev.brightness_set_blocking = uniwill_kbd_led_mc_brightness_set;
 	data->kbd_led_mc_cdev.led_cdev.brightness_get = uniwill_kbd_led_mc_brightness_get;
@@ -3733,6 +3870,10 @@ static int uniwill_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
+	ret = devm_mutex_init(&pdev->dev, &data->custom_lock);
+	if (ret < 0)
+		return ret;
+
 	ret = uniwill_ec_init(data);
 	if (ret < 0)
 		return ret;
@@ -3740,7 +3881,7 @@ static int uniwill_probe(struct platform_device *pdev)
 	data->features = device_descriptor.features;
 	data->kbd_led_single_color = device_descriptor.kbd_led_single_color;
 	data->kbd_led_max_brightness = device_descriptor.kbd_led_max_brightness;
-	data->lightbar_max_brightness = device_descriptor.lightbar_max_brightness;
+	data->lightbar_max_intensity = device_descriptor.lightbar_max_intensity;
 
 	/*
 	 * Some devices might need to perform some device-specific initialization steps
@@ -3752,6 +3893,10 @@ static int uniwill_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return ret;
 	}
+
+	ret = uniwill_custom_cache_init(data);
+	if (ret < 0)
+		return ret;
 
 	uniwill_profile_init(data);
 
@@ -4089,7 +4234,7 @@ static struct uniwill_device_descriptor lapqc71a_lapqc71b_descriptor __initdata 
 		    UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN,
-	.lightbar_max_brightness = 36,
+	.lightbar_max_intensity = 36,
 };
 
 static struct uniwill_device_descriptor lapac71h_descriptor __initdata = {
@@ -4103,6 +4248,20 @@ static struct uniwill_device_descriptor lapac71h_descriptor __initdata = {
 		    UNIWILL_FEATURE_SECONDARY_FAN,
 };
 
+static struct uniwill_device_descriptor lapkc71e_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_TOUCHPAD_TOGGLE |
+		    UNIWILL_FEATURE_LIGHTBAR |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_LIMIT |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL,
+	.lightbar_max_intensity = 200,
+};
+
 static struct uniwill_device_descriptor lapkc71f_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
@@ -4113,27 +4272,23 @@ static struct uniwill_device_descriptor lapkc71f_descriptor __initdata = {
 		    UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN,
-	.lightbar_max_brightness = 200,
+	.lightbar_max_intensity = 200,
 };
 
-/*
- * The featuresets below reflect somewhat chronological changes:
- * 1 -> 2: UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL is added to the EC firmware.
- * 2 -> 3: UNIWILL_FEATURE_USB_C_POWER_PRIORITY is removed from the EC firmware.
- * Some devices might divert from this timeline.
- */
-
-static struct uniwill_device_descriptor tux_featureset_1_descriptor __initdata = {
+static struct uniwill_device_descriptor pfxnuxx_pfxluxx_phxprxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
 		    UNIWILL_FEATURE_CPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN |
-		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 2,
 };
 
-static struct uniwill_device_descriptor tux_featureset_1_nvidia_descriptor __initdata = {
+static struct uniwill_device_descriptor gkxmrxx_gkxnpxx_gkxnrxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
@@ -4141,10 +4296,26 @@ static struct uniwill_device_descriptor tux_featureset_1_nvidia_descriptor __ini
 		    UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN |
-		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
 };
 
-static struct uniwill_device_descriptor tux_featureset_2_nvidia_descriptor __initdata = {
+static struct uniwill_device_descriptor gmxmpxx_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_LIGHTBAR |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
+	.lightbar_max_intensity = 36,
+};
+
+static struct uniwill_device_descriptor phxtqxx_phxagxx_phxaqxx_phxpgxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
@@ -4153,10 +4324,109 @@ static struct uniwill_device_descriptor tux_featureset_2_nvidia_descriptor __ini
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN |
 		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
-		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 2,
 };
 
-static struct uniwill_device_descriptor tux_featureset_3_nvidia_descriptor __initdata = {
+static struct uniwill_device_descriptor gmxmgxx_gmxngxx_gmxxgxx_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
+};
+
+static struct uniwill_device_descriptor gmxzgxx_gmxtgxx_pol_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
+};
+
+static struct uniwill_device_descriptor gmxzgxx_gmxtgxx_ste_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_LIGHTBAR |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
+	.lightbar_max_intensity = 36,
+};
+
+static int gmxrgxx_probe(struct uniwill_data *data)
+{
+	unsigned int value;
+	int ret;
+
+	ret = regmap_read(data->regmap, EC_ADDR_SUPPORT_1, &value);
+	if (ret < 0)
+		return ret;
+
+	if (value & LIGHTBAR) {
+		data->features |= UNIWILL_FEATURE_LIGHTBAR;
+		data->lightbar_max_intensity = 36;
+	}
+
+	ret = regmap_read(data->regmap, EC_ADDR_SUPPORT_2, &value);
+	if (ret < 0)
+		return ret;
+
+	if (value & RGB_KEYBOARD) {
+		data->features |= UNIWILL_FEATURE_KEYBOARD_BACKLIGHT;
+		data->kbd_led_single_color = false;
+		data->kbd_led_max_brightness = 4;
+	}
+
+	return 0;
+};
+
+static struct uniwill_device_descriptor gmxrgxx_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL,
+	.probe = gmxrgxx_probe,
+};
+
+static struct uniwill_device_descriptor gmxagxx_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_LIGHTBAR |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL,
+	.lightbar_max_intensity = 36,
+};
+
+static struct uniwill_device_descriptor gmxxgxx_gmxpxxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
@@ -4167,7 +4437,7 @@ static struct uniwill_device_descriptor tux_featureset_3_nvidia_descriptor __ini
 		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL,
 };
 
-static struct uniwill_device_descriptor tux_featureset_4_descriptor __initdata = {
+static struct uniwill_device_descriptor gxxhrxx_gxxmrxx_xxxx4nxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
@@ -4175,10 +4445,29 @@ static struct uniwill_device_descriptor tux_featureset_4_descriptor __initdata =
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN |
 		    UNIWILL_FEATURE_AC_AUTO_BOOT |
-		    UNIWILL_FEATURE_USB_POWERSHARE,
+		    UNIWILL_FEATURE_USB_POWERSHARE |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 4,
 };
 
-static struct uniwill_device_descriptor tux_featureset_4_nvidia_descriptor __initdata = {
+static struct uniwill_device_descriptor gmxhgxx_descriptor __initdata = {
+	.features = UNIWILL_FEATURE_FN_LOCK |
+		    UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
+		    UNIWILL_FEATURE_CPU_TEMP |
+		    UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
+		    UNIWILL_FEATURE_AC_AUTO_BOOT |
+		    UNIWILL_FEATURE_USB_POWERSHARE |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
+};
+
+static struct uniwill_device_descriptor gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
@@ -4191,7 +4480,7 @@ static struct uniwill_device_descriptor tux_featureset_4_nvidia_descriptor __ini
 		    UNIWILL_FEATURE_USB_POWERSHARE,
 };
 
-static int phxtxx1_probe(struct uniwill_data *data)
+static int phxtuxx_phxtrxx_probe(struct uniwill_data *data)
 {
 	unsigned int value;
 	int ret;
@@ -4206,17 +4495,20 @@ static int phxtxx1_probe(struct uniwill_data *data)
 	return 0;
 };
 
-static struct uniwill_device_descriptor phxtxx1_descriptor __initdata = {
+static struct uniwill_device_descriptor phxtuxx_phxtrxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
 		    UNIWILL_FEATURE_CPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
-		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
-	.probe = phxtxx1_probe,
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 2,
+	.probe = phxtuxx_phxtrxx_probe,
 };
 
-static int phxarx1_phxaqf1_probe(struct uniwill_data *data)
+static int phxarxx_phxaqxx_probe(struct uniwill_data *data)
 {
 	unsigned int value;
 	int ret;
@@ -4232,22 +4524,28 @@ static int phxarx1_phxaqf1_probe(struct uniwill_data *data)
 	return 0;
 };
 
-static struct uniwill_device_descriptor phxarx1_phxaqf1_descriptor __initdata = {
+static struct uniwill_device_descriptor phxarxx_phxaqxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES |
 		    UNIWILL_FEATURE_CPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN |
 		    UNIWILL_FEATURE_SECONDARY_FAN |
-		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY,
-	.probe = phxarx1_phxaqf1_probe,
+		    UNIWILL_FEATURE_USB_C_POWER_PRIORITY |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 2,
+	.probe = phxarxx_phxaqxx_probe,
 };
 
-static struct uniwill_device_descriptor pf5pu1g_descriptor __initdata = {
+static struct uniwill_device_descriptor pfxpuxx_descriptor __initdata = {
 	.features = UNIWILL_FEATURE_FN_LOCK |
 		    UNIWILL_FEATURE_SUPER_KEY |
 		    UNIWILL_FEATURE_CPU_TEMP |
-		    UNIWILL_FEATURE_PRIMARY_FAN,
+		    UNIWILL_FEATURE_PRIMARY_FAN |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT,
+	.kbd_led_single_color = true,
+	.kbd_led_max_brightness = 2,
 };
 
 static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
@@ -4264,12 +4562,12 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
 	.kbd_led_max_brightness = 2,
 };
 
-/* MR fork: 机械革命 (Uniwill ODM) 默认 descriptor —— 最小功能集。
+/* MR fork: 机械革命 JIAOLONG Series-X6xR55xK (X6DR57TK, Uniwill ODM) 专用 descriptor。
    hwmon/电池不依赖 features；平台性能模式 + 静音狂暴为本分支核心；
    触摸板禁用不在此列：EC 0x7A6 位不影响 Linux I2C-HID 触摸板设备，
    禁用请走桌面机制（GNOME send-events / xinput，详见 README）。
 
-   刻意【不】启用的上游 feature 位（都是"本机未知/不成立"，不是遗漏）：
+   上游 feature 位说明（刻意不启用的不是遗漏）：
 
    - USB_C_POWER_PRIORITY (0x7CC bit7)：这版固件里 0x7CC 是【只读遥测 +
      EC 维护的状态】，不是主机权威的控制项。实测（2026-09，ACPI ECRR/ECRW
@@ -4309,15 +4607,20 @@ static struct uniwill_device_descriptor x4sp4nal_descriptor __initdata = {
      走 MR 自己的 UNIWILL_FEATURE_POWER_INPUT（dc_present / adapter_power /
      usb_c1_power / usb_c2_power / usb_c1_online / usb_c2_online），
      不写 0x7CC，也不复用上面这个上游 feature 位。
-   - BATTERY_CHARGE_MODES：本机未验证（充电模式的固件语义未知）。
-   - KEYBOARD_BACKLIGHT：本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
+   - BATTERY_CHARGE_MODES：本机硬件支持（上游待合入 descriptor 已启用），
+     但 fork 尚未实现/验证相关接口，暂时保持关闭。
+   - 已启用：KEYBOARD_BACKLIGHT。本机是 **单区域 RGB** 键盘（REPORT 4.11：0x769/0x76A/
      0x76B = R/G/B 等级 0..50，0x78C bit5-7 = 亮度，0x78C bit1 = 开关，
      0x78C bit4 = 自清零触发；无 USB-HID 键盘 RGB），因此走 RGB 路径
      （kbd_led_single_color = false），亮度 4 档（0..4）。
+   - 已启用：NVIDIA_CTGP_CONTROL。ctgp_offset 写 EC 0x744，是相对 base TGP
+     的瓦数偏移；base/max TGP 和 Dynamic Boost 共同的上限由 EC/VBIOS 按
+     GPU 型号决定，驱动不硬编码。0x743-0x747 在 GCU ECSpec 里也对应 MYFAN2
+     L1-L5 PWM，本 fork 不使用那组用户 PWM 接口。
 
    规律：上游的 feature 位是"某台 TUXEDO 上验证过"，不等于本机成立。
    新位先确认那个寄存器归谁，再决定开不开。 */
-static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
+static struct uniwill_device_descriptor mechrevo_jiaolong_series_x6xr55xk __initdata = {
 	/* FN lock (0x74E bit4) and Win-key/super-key lock (0x768/0x767) are
 	 * verified working on this machine (REPORT 4.9, 2026-08), enable them.
 	 * Fan boost (0x751 bit6) is offered by the OEM service on this machine
@@ -4326,6 +4629,7 @@ static struct uniwill_device_descriptor mechrevo_descriptor __initdata = {
 	 * (0x49F), and per-port USB-C power/online (0x7CC bits 4/5, 0x7CD/0x7CE). */
 	.features = UNIWILL_FEATURE_CPU_TEMP | UNIWILL_FEATURE_GPU_TEMP |
 		    UNIWILL_FEATURE_PRIMARY_FAN | UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
 		    UNIWILL_FEATURE_BATTERY_CHARGE_LIMIT |
 		    UNIWILL_FEATURE_AC_AUTO_BOOT | UNIWILL_FEATURE_USB_POWERSHARE |
 		    UNIWILL_FEATURE_PLATFORM_PROFILE | UNIWILL_FEATURE_SILENT_TURBO |
@@ -4405,6 +4709,14 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 		.ident = "Intel NUC x15",
 		.matches = {
 			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel(R) Client Systems"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "LAPKC71E"),
+		},
+		.driver_data = &lapkc71e_descriptor,
+	},
+	{
+		.ident = "Intel NUC x15",
+		.matches = {
+			DMI_EXACT_MATCH(DMI_SYS_VENDOR, "Intel(R) Client Systems"),
 			DMI_EXACT_MATCH(DMI_PRODUCT_NAME, "LAPKC71F"),
 		},
 		.driver_data = &lapkc71f_descriptor,
@@ -4415,7 +4727,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PHxTxX1"),
 		},
-		.driver_data = &phxtxx1_descriptor,
+		.driver_data = &phxtuxx_phxtrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14 Gen6 Intel",
@@ -4423,7 +4735,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PHxTQx1"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &phxtqxx_phxagxx_phxaqxx_phxpgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/16 Gen7 Intel",
@@ -4431,7 +4743,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PHxARX1_PHxAQF1"),
 		},
-		.driver_data = &phxarx1_phxaqf1_descriptor,
+		.driver_data = &phxarxx_phxaqxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 16 Gen7 Intel/Commodore Omnia-Book Pro Gen 7",
@@ -4439,7 +4751,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PH6AG01_PH6AQ71_PH6AQI1"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &phxtqxx_phxagxx_phxaqxx_phxpgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/16 Gen8 Intel/Commodore Omnia-Book Pro Gen 8",
@@ -4447,7 +4759,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PH4PRX1_PH6PRX1"),
 		},
-		.driver_data = &tux_featureset_1_descriptor,
+		.driver_data = &pfxnuxx_pfxluxx_phxprxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14 Gen8 Intel/Commodore Omnia-Book Pro Gen 8",
@@ -4455,7 +4767,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PH4PG31"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &phxtqxx_phxagxx_phxaqxx_phxpgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 16 Gen8 Intel",
@@ -4463,7 +4775,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PH6PG01_PH6PG71"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &phxtqxx_phxagxx_phxaqxx_phxpgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/15 Gen9 AMD",
@@ -4471,7 +4783,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GXxHRXx"),
 		},
-		.driver_data = &tux_featureset_4_descriptor,
+		.driver_data = &gxxhrxx_gxxmrxx_xxxx4nxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/15 Gen9 Intel/Commodore Omnia-Book 15 Gen9",
@@ -4479,7 +4791,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GXxMRXx"),
 		},
-		.driver_data = &tux_featureset_4_descriptor,
+		.driver_data = &gxxhrxx_gxxmrxx_xxxx4nxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/15 Gen10 AMD",
@@ -4487,7 +4799,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "XxHP4NAx"),
 		},
-		.driver_data = &tux_featureset_4_descriptor,
+		.driver_data = &gxxhrxx_gxxmrxx_xxxx4nxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 14/15 Gen10 AMD",
@@ -4495,7 +4807,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "XxKK4NAx_XxSP4NAx"),
 		},
-		.driver_data = &tux_featureset_4_descriptor,
+		.driver_data = &gxxhrxx_gxxmrxx_xxxx4nxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Pro 15 Gen10 Intel",
@@ -4503,7 +4815,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "XxAR4NAx"),
 		},
-		.driver_data = &tux_featureset_4_descriptor,
+		.driver_data = &gxxhrxx_gxxmrxx_xxxx4nxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Max 15 Gen10 AMD",
@@ -4511,7 +4823,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X5KK45xS_X5SP45xS"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Max 16 Gen10 AMD",
@@ -4519,7 +4831,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6HP45xU"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Max 16 Gen10 AMD",
@@ -4527,7 +4839,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6KK45xU_X6SP45xU"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Max 15 Gen10 Intel",
@@ -4535,7 +4847,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X5AR45xS"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO InfinityBook Max 16 Gen10 Intel",
@@ -4543,7 +4855,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6AR55xU"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15 Gen1 AMD",
@@ -4551,7 +4863,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1501A1650TI"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15 Gen1 AMD",
@@ -4559,7 +4871,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1501A2060"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 17 Gen1 AMD",
@@ -4567,7 +4879,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1701A1650TI"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 17 Gen1 AMD",
@@ -4575,7 +4887,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1701A2060"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15 Gen1 Intel",
@@ -4583,7 +4895,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1501I1650TI"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15 Gen1 Intel",
@@ -4591,7 +4903,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1501I2060"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 17 Gen1 Intel",
@@ -4599,7 +4911,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1701I1650TI"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 17 Gen1 Intel",
@@ -4607,7 +4919,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "POLARIS1701I2060"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gkxmrxx_gkxnpxx_gkxnrxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Trinity 15 Intel Gen1",
@@ -4615,7 +4927,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "TRINITY1501I"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gmxmpxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Trinity 17 Intel Gen1",
@@ -4623,7 +4935,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "TRINITY1701I"),
 		},
-		.driver_data = &tux_featureset_1_nvidia_descriptor,
+		.driver_data = &gmxmpxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15/17 Gen2 AMD",
@@ -4631,7 +4943,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxMGxx"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &gmxmgxx_gmxngxx_gmxxgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15/17 Gen2 Intel",
@@ -4639,23 +4951,39 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxNGxx"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &gmxmgxx_gmxngxx_gmxxgxx_descriptor,
 	},
 	{
-		.ident = "TUXEDO Stellaris/Polaris 15/17 Gen3 AMD",
+		.ident = "TUXEDO Polaris 15/17 Gen3 AMD",
 		.matches = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
-			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxZGxx"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "POLARIS1XA03"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &gmxzgxx_gmxtgxx_pol_descriptor,
 	},
 	{
-		.ident = "TUXEDO Stellaris/Polaris 15/17 Gen3 Intel",
+		.ident = "TUXEDO Polaris 15/17 Gen3 Intel",
 		.matches = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
-			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxTGxx"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "POLARIS1XI03"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &gmxzgxx_gmxtgxx_pol_descriptor,
+	},
+	{
+		.ident = "TUXEDO Stellaris 15/17 Gen3 AMD",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "STELLARIS1XA03"),
+		},
+		.driver_data = &gmxzgxx_gmxtgxx_ste_descriptor,
+	},
+	{
+		.ident = "TUXEDO Stellaris 15/17 Gen3 Intel",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
+			DMI_EXACT_MATCH(DMI_PRODUCT_SKU, "STELLARIS1XI03"),
+		},
+		.driver_data = &gmxzgxx_gmxtgxx_ste_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris/Polaris 15/17 Gen4 AMD",
@@ -4663,7 +4991,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxRGxx"),
 		},
-		.driver_data = &tux_featureset_3_nvidia_descriptor,
+		.driver_data = &gmxrgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 15 Gen4 Intel",
@@ -4671,7 +4999,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxAGxx"),
 		},
-		.driver_data = &tux_featureset_3_nvidia_descriptor,
+		.driver_data = &gmxagxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Polaris 15/17 Gen5 AMD",
@@ -4679,7 +5007,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxXGxx"),
 		},
-		.driver_data = &tux_featureset_2_nvidia_descriptor,
+		.driver_data = &gmxmgxx_gmxngxx_gmxxgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen5 AMD",
@@ -4687,7 +5015,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GM6XGxX"),
 		},
-		.driver_data = &tux_featureset_3_nvidia_descriptor,
+		.driver_data = &gmxxgxx_gmxpxxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16/17 Gen5 Intel/Commodore ORION Gen 5",
@@ -4695,7 +5023,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxPXxx"),
 		},
-		.driver_data = &tux_featureset_3_nvidia_descriptor,
+		.driver_data = &gmxxgxx_gmxpxxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris Slim 15 Gen6 AMD",
@@ -4703,7 +5031,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GMxHGxx"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxhgxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris Slim 15 Gen6 Intel/Commodore ORION Slim 15 Gen6",
@@ -4711,7 +5039,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GM5IXxA"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen6 Intel/Commodore ORION 16 Gen6",
@@ -4719,7 +5047,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GM6IXxB_MB1"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen6 Intel/Commodore ORION 16 Gen6",
@@ -4727,7 +5055,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GM6IXxB_MB2"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 17 Gen6 Intel/Commodore ORION 17 Gen6",
@@ -4735,7 +5063,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "GM7IXxN"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen7 AMD",
@@ -4743,7 +5071,15 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6FR5xxY"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
+	},
+	{
+		.ident = "PCSpecialist Recoil 16 AMD",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "PCSpecialist"),
+			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6FR57TY"),
+		},
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen7 Intel",
@@ -4751,7 +5087,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6AR5xxY"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Stellaris 16 Gen7 Intel",
@@ -4759,7 +5095,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "X6AR5xxY_mLED"),
 		},
-		.driver_data = &tux_featureset_4_nvidia_descriptor,
+		.driver_data = &gmxixxx_xxxx45xx_xxxx55xx_xxxx57xx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Book BA15 Gen10 AMD",
@@ -4767,7 +5103,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PF5PU1G"),
 		},
-		.driver_data = &pf5pu1g_descriptor,
+		.driver_data = &pfxpuxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Pulse 14 Gen1 AMD",
@@ -4775,7 +5111,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PULSE1401"),
 		},
-		.driver_data = &tux_featureset_1_descriptor,
+		.driver_data = &pfxnuxx_pfxluxx_phxprxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Pulse 15 Gen1 AMD",
@@ -4783,7 +5119,7 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PULSE1501"),
 		},
-		.driver_data = &tux_featureset_1_descriptor,
+		.driver_data = &pfxnuxx_pfxluxx_phxprxx_descriptor,
 	},
 	{
 		.ident = "TUXEDO Pulse 15 Gen2 AMD",
@@ -4791,21 +5127,23 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_MATCH(DMI_SYS_VENDOR, "TUXEDO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "PF5LUXG"),
 		},
-		.driver_data = &tux_featureset_1_descriptor,
+		.driver_data = &pfxnuxx_pfxluxx_phxprxx_descriptor,
 	},
-	/* MR fork: 机械革命 (Mechrevo, Uniwill ODM)。实测本机 (2026-08, Linux 侧 sysfs):
+	/* MR fork: 机械革命 X6DR57TK（JIAOLONG Series，BIOS 型号族 X6DR5xxKN）。
+	 * 实测本机 (2026-08, Linux 侧 sysfs):
 	 *   sys_vendor/board_vendor/chassis_vendor = "MECHREVO"
 	 *   product_name = "JIAOLONG Series", product_version = "Standard"
 	 *   board_name   = "JIAOLONG Series-X6xR55xK"
-	 *   BIOS         = American Megatrends N.1.40MRO56
-	 * vendor+board 精确匹配，避免误绑其它 MECHREVO 机型；新机型请另加条目。 */
+	 *   BIOS         = American Megatrends N.1.49MRO58
+	 * X6DR57TK / X6DR5xxKN 不在 DMI 字段中，故仍按 vendor+board 精确匹配；
+	 * 其它 MECHREVO 机型请另加自己的 descriptor 和条目。 */
 	{
-		.ident = "Mechrevo JIAOLONG Series-X6xR55xK",
+		.ident = "MECHREVO JIAOLONG Series-X6xR55xK",
 		.matches = {
 			DMI_MATCH(DMI_SYS_VENDOR, "MECHREVO"),
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "JIAOLONG Series-X6xR55xK"),
 		},
-		.driver_data = &mechrevo_descriptor,
+		.driver_data = &mechrevo_jiaolong_series_x6xr55xk,
 	},
 	{ }
 };
@@ -4846,22 +5184,36 @@ static int __init uniwill_init(void)
 		device_descriptor.kbd_led_single_color = false;
 		/* Some models only support 3 brightness levels */
 		device_descriptor.kbd_led_max_brightness = 4;
-		/* Some models only support 36 brightness levels per color component */
-		device_descriptor.lightbar_max_brightness = 200;
+		/* Some models only support 36 intensity levels per color component */
+		device_descriptor.lightbar_max_intensity = 200;
 		pr_warn("Enabling potentially unsupported features\n");
 	}
 
-	ret = platform_driver_register(&uniwill_driver);
+	/*
+	 * We cannot register the trigger inside the .probe callback of the
+	 * platform driver, because each trigger needs a unique name.
+	 */
+	ret = led_trigger_register(&uniwill_lightbar_trigger);
 	if (ret < 0)
 		return ret;
 
+	ret = platform_driver_register(&uniwill_driver);
+	if (ret < 0)
+		goto err_platform;
+
 	ret = uniwill_wmi_register_driver();
-	if (ret < 0) {
-		platform_driver_unregister(&uniwill_driver);
-		return ret;
-	}
+	if (ret < 0)
+		goto err_wmi;
 
 	return 0;
+
+err_wmi:
+	platform_driver_unregister(&uniwill_driver);
+
+err_platform:
+	led_trigger_unregister(&uniwill_lightbar_trigger);
+
+	return ret;
 }
 module_init(uniwill_init);
 
@@ -4869,6 +5221,7 @@ static void __exit uniwill_exit(void)
 {
 	uniwill_wmi_unregister_driver();
 	platform_driver_unregister(&uniwill_driver);
+	led_trigger_unregister(&uniwill_lightbar_trigger);
 }
 module_exit(uniwill_exit);
 

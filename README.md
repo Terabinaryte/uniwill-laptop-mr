@@ -16,13 +16,17 @@ power limits, system switches).
 - Module renamed: `uniwill-laptop.ko` -> **`uniwill-laptop-mr.ko`**
   (load with `modprobe uniwill-laptop-mr` / `insmod uniwill-laptop-mr.ko`)
 - Driver names: `uniwill_acpi_mr` / `uniwill-wmi-mr` (avoid clashing with mainline)
-- Added DMI entry for Mechrevo (Uniwill ODM) machines
-  - Verified on-device (2026-08): vendor `MECHREVO` + board `JIAOLONG Series-X6xR55xK`
-    (`dmidecode`/sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series, BIOS AMI N.1.40MRO56)
-  - Exact match (vendor + board) so other Mechrevo models need their own entry
-- Default Mechrevo descriptor enables HWMON + BATTERY + PLATFORM_PROFILE +
-  SILENT_TURBO (custom-mode primitives always exposed); FN_LOCK/TOUCHPAD/
-  LIGHTBAR intentionally **not** enabled (see touchpad note below)
+- Added DMI entry/descriptor for Mechrevo JIAOLONG Series-X6xR55xK
+  (model X6DR57TK, Uniwill ODM)
+  - Verified on-device (2026-08): vendor `MECHREVO` + board `JIAOLONG Series-X6xR55xK`;
+    model code X6DR57TK, BIOS `X6DR5xxKN` N.1.49MRO58
+    (sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series)
+  - Exact match (vendor + board) so other Mechrevo models need their own entry/descriptor
+- Default JIAOLONG Series-X6xR55xK descriptor enables HWMON + battery +
+  platform_profile + silent turbo + FN/super-key lock + fan boost + keyboard
+  backlight + NVIDIA cTGP + AC auto boot / USB powershare / charge limit +
+  read-only power-input telemetry (custom-mode primitives always exposed);
+  TOUCHPAD and LIGHTBAR remain disabled (see touchpad note below)
 - WMI GUID / ACPI ID unchanged (`ABBC0F72-...` / `INOU0000`) — hardware matching untouched
 
 ## Touchpad note (important)
@@ -48,6 +52,8 @@ sudo modprobe uniwill-laptop-mr        # DMI entry matches this machine now
 
 Needs a recent kernel (>= 7.2, matching the upstream this fork now tracks) with headers
 installed; build out-of-tree with the standalone Makefile (this repo).
+The lightbar rainbow trigger needs `CONFIG_LEDS_TRIGGERS`; the out-of-tree build
+does not `select` it, so enable it in your kernel config.
 
 ## MR fork features: performance mode (EC 0x751)
 
@@ -86,19 +92,30 @@ tables):
 /sys/bus/platform/devices/INOU0000:00/custom_mode      # 0/1, read-write
 ```
 
-`echo 1 > custom_mode` enters custom mode and applies built-in safe
-defaults (PL 75/85/85 W + a mild default fan curve) until the userspace
-daemon writes its own `power_limits` / `fan_tables`; `echo 0` leaves
-custom mode and restores normal fan control.
+`echo 1 > custom_mode` enters custom mode and applies the cached custom-mode
+settings. Until the userspace daemon writes its own `power_limits` /
+`fan_tables`, the caches are filled from the built-in safe defaults (PL
+75/85/85 W + a mild default fan curve); `echo 0` leaves custom mode and
+restores normal fan control.
+
+All four custom-mode nodes below return the driver's in-memory caches, not the
+EC registers. The EC clears 0x783-0x785 when custom mode is left, so the power
+limits are restored from the cache on every re-entry. TCC and fan sensitivity
+are cached from the EC at probe time and written again on each custom-mode
+entry; the fan table is written on first entry (or whenever userspace writes
+it) and the EC keeps it across custom-mode exits. The values only take effect
+while custom mode is active, so reading the cached values in standard mode is
+intended. Once they have been written, a hotkey cycle into custom mode does not
+need the daemon to re-apply them.
 
 Custom-mode primitives (the fan tables themselves are written by the userspace
-daemon; the driver only exposes the EC registers):
+daemon; the driver caches and exposes them):
 
 ```
 /sys/bus/platform/devices/INOU0000:00/power_limits    # "SPL SPPT FPPT" watts -> EC 0x783/784/785 (PL1>=75 also sets VRM 65/120)
 /sys/bus/platform/devices/INOU0000:00/tcc_offset      # TCC target temp in °C, 0..127 (bit7=enable) -> EC 0x786; write 0 to disable
 /sys/bus/platform/devices/INOU0000:00/fan_sensitivity  # fan curve step interval in ms (100..12700, step 100; bit7=enable) -> EC 0x787
-/sys/bus/platform/devices/INOU0000:00/fan_tables      # 96 decimals: 48 CPU (up/down/duty*16) + 48 GPU -> EC 0xF00-0xF5F
+/sys/bus/platform/devices/INOU0000:00/fan_tables      # write: 96 decimals: 48 CPU (up/down/duty*16) + 48 GPU; read: cached raw 0xF00-0xF5F image
 ```
 
 `fan_sensitivity` mirrors the OEM `ADDR_TimAP_FanSwitchSpeedT100mSec`
@@ -108,8 +125,10 @@ enables it, `0` = disabled (OEM safe state). 300 ms = `echo 300 > fan_sensitivit
 `fan_tables` write format: `up down duty` repeated 16 times for the CPU table,
 then 16 times for the GPU table (duty is the raw register value, 0..200 =
 percent*2; the driver handles the EC layout: UpT[15]=0xFF sentinel, DownT
-shifted by one). The driver clears the region with the table control bit off,
-writes both tables and re-enables the control bit. Note the last three bytes
+shifted by one). Reads return the cached raw 0xF00-0xF5F register image
+(UpT/DownT/Duty blocks), not the interleaved write format. The driver clears
+the region with the table control bit off, writes both tables and re-enables
+the control bit. Note the last three bytes
 of the GPU duty window (0xF5D-0xF5F) are the OEM `RamFan1p5` status/control
 registers, not duty slots — keep them 0. Quick tests:
 
@@ -125,8 +144,9 @@ Performance hotkey (WMI event `0xB0`, the physical key next to the power button)
 - The driver cycles the profile itself (`quiet -> balanced -> performance`)
   and emits `KEY_F14` for userspace OSDs.
 - With `cycle_custom=1` the cycle becomes `quiet -> balanced -> performance ->
-  custom` (OEM order: 办公→均衡→狂暴→自定义). It starts disabled because the
-  userspace daemon must write the fan tables first:
+  custom` (OEM order: 办公→均衡→狂暴→自定义). It starts disabled so userspace
+  can write its own fan tables / power limits first; after that the driver
+  applies its cached values on every custom entry:
   ```
   sudo modprobe uniwill-laptop-mr cycle_custom=1     # or echo 1 > /sys/module/uniwill_laptop_mr/parameters/cycle_custom
   ```
