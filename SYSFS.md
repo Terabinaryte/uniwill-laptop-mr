@@ -24,8 +24,8 @@ full activation chain (measured 2026-08, both Windows A/B and Linux):
 ```
 0x741 bit0  online bit (Set_APExistToEC)   — always set by the driver
 0x706 = 0x41  custom master switch (SetCustomModetoEC)  — 0x40 = off
-0x726 bit7  custom mode flag
-0x727 bit6  custom light + detection bit
+0x726 bit7  auxiliary custom flag (set/cleared with CUME)
+0x727 bit6  CUME — custom-mode detection bit (used by the OEM GCU service)
 0x7C5 bit7  independent CPU/GPU fan control (SetEcFanControlRespective)
 0x7C6 bit2  RamFan1p5 table control
 ```
@@ -37,7 +37,7 @@ full activation chain (measured 2026-08, both Windows A/B and Linux):
 ### `custom_mode` — enter / leave custom mode
 
 ```
-cat custom_mode          # 0/1, 1 = custom mode active (0x726 bit7)
+cat custom_mode          # 0/1, 1 = custom mode active (0x727 bit6, CUME)
 echo 1 > custom_mode     # enter: full chain + cached settings
 echo 0 > custom_mode     # leave: clear all five bits, 0x706=0x40
 ```
@@ -86,7 +86,7 @@ it. Prefer `custom_mode` for daemon-driven custom profiles.
 | quiet    | `0xA0`   | 办公 (office) |
 | balanced | `0x00`   | 均衡 (balanced) |
 | perform. | `0x10`   | 狂暴 (turbo) |
-| custom   | (unchanged) | 自定义 (0x726 bit7 flag + tables) |
+| custom   | (unchanged) | 自定义 (0x727 bit6 CUME + tables) |
 
 Fan boost (0x751 bit6) is an overlay, preserved across switches.
 

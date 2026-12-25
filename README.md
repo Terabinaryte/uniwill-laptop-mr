@@ -22,6 +22,12 @@ power limits, system switches).
     model code X6DR57TK, BIOS `X6DR5xxKN` N.1.49MRO58
     (sysfs: sys_vendor=MECHREVO, product=JIAOLONG Series)
   - Exact match (vendor + board) so other Mechrevo models need their own entry/descriptor
+- Added DMI entry/descriptor for Mechrevo KUANGSHI-JIGUANG Series-X6xx55xW-B2
+  (issue #1, BIOS N.1.25MRO33, project 0x1A)
+  - Custom-mode detection follows the OEM GCU service (`0x727` bit6, CUME);
+    `0x726` bit7 is still set/cleared alongside it
+  - Battery charge modes are enabled for testing; charge limit, silent turbo,
+    read-only power input and UFME (`0x751` bit7) remain under test/disabled
 - Default JIAOLONG Series-X6xR55xK descriptor enables HWMON + battery +
   platform_profile + silent turbo + FN/super-key lock + fan boost + keyboard
   backlight + NVIDIA cTGP + AC auto boot / USB powershare / charge limit +
@@ -68,9 +74,9 @@ does not `select` it, so enable it in your kernel config.
 | quiet    | `0xA0`   | 办公 (office) |
 | balanced | `0x00`   | 均衡 (balanced) |
 | perform. | `0x10`   | 狂暴 (turbo) |
-| custom   | (0x00)   | 自定义（0x726 bit7 + 0x727 bit6 灯 + 0x7C6 bit2 表控，0x751 不变）|
+| custom   | (0x00)   | 自定义（0x727 bit6 CUME + 0x726 bit7 + 0x7C6 bit2 表控，0x751 不变）|
 
-- Reading decodes the current EC state; when the custom flag (0x726 bit7) is
+- Reading decodes the current EC state; when CUME (0x727 bit6) is
   set the profile reads back as `custom` (measured 2026-08, REPORT 4.6.1).
 - Fan boost bit (`0x40`) is an overlay: preserved on both reads and writes when
   switching profiles (measured 2026-08).

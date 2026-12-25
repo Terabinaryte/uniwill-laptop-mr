@@ -197,9 +197,10 @@
 #define COPILOT_KEY_LOCK		BIT(2)
 
 /* MR fork: custom mode (measured 2026-08, see REPORT 4.6.1).
- * The custom-mode flag byte is EC_ADDR_OEM_9 (0x0726), upstream's name for
- * this register: bit7 = EC custom-mode flag; 0x727 bit6 = custom light +
- * detection bit. */
+ * The OEM GCU service detects custom mode from 0x727 bit6 (CUME); its
+ * SetFanMode() also sets/clears 0x726 bit7 alongside it. Use 0x727 bit6 for
+ * detection and keep 0x726 bit7 in sync when entering/leaving custom mode.
+ */
 #define EC_CUSTOM_MODE_ENABLE		BIT(7)
 /* MR fork: power-on after AC re-insert (UserSetAcRecoverySwitch, REPORT
  * 4.6.1): 1 = auto power-on when AC is connected. */
@@ -1261,7 +1262,7 @@ static int uniwill_profile_probe(void *drvdata, unsigned long *choices)
 }
 
 /* Decode the current EC state into a platform profile option.
- * Custom mode (0x726 bit7 flag) takes priority over the 0x751 mode byte:
+ * Custom mode (0x727 bit6, CUME) takes priority over the 0x751 mode byte:
  * measured 2026-08 shows custom mode keeps 0x751 = 0x00, the distinction
  * lives entirely in the 0x726/0x727/0x7C6 flags (REPORT 4.6.1). */
 static enum platform_profile_option uniwill_decode_mode(struct uniwill_data *data)
@@ -1269,8 +1270,8 @@ static enum platform_profile_option uniwill_decode_mode(struct uniwill_data *dat
 	unsigned int value;
 	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_OEM_9, &value);
-	if (ret == 0 && (value & EC_CUSTOM_MODE_ENABLE))
+	ret = regmap_read(data->regmap, EC_ADDR_AP_CUSTOM_LIGHT, &value);
+	if (ret == 0 && (value & AP_CUSTOM_LIGHT_ENABLE))
 		return PLATFORM_PROFILE_CUSTOM;
 
 	ret = regmap_read(data->regmap, EC_ADDR_MANUAL_FAN_CTRL, &value);
@@ -1451,8 +1452,8 @@ static int uniwill_profile_set(struct device *dev, enum platform_profile_option 
 
 	/* Now leave custom mode (clears the flag, the light, the independent
 	 * fan control, the table control and the master switch). */
-	ret = regmap_read(data->regmap, EC_ADDR_OEM_9, &cur);
-	if (ret == 0 && (cur & EC_CUSTOM_MODE_ENABLE))
+	ret = regmap_read(data->regmap, EC_ADDR_AP_CUSTOM_LIGHT, &cur);
+	if (ret == 0 && (cur & AP_CUSTOM_LIGHT_ENABLE))
 		ret = uniwill_custom_leave(data);
 	if (ret < 0)
 		return ret;
@@ -2084,11 +2085,11 @@ static ssize_t custom_mode_show(struct device *dev, struct device_attribute *att
 	unsigned int value;
 	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_OEM_9, &value);
+	ret = regmap_read(data->regmap, EC_ADDR_AP_CUSTOM_LIGHT, &value);
 	if (ret < 0)
 		return ret;
 
-	return sysfs_emit(buf, "%d\n", !!(value & EC_CUSTOM_MODE_ENABLE));
+	return sysfs_emit(buf, "%d\n", !!(value & AP_CUSTOM_LIGHT_ENABLE));
 }
 
 static ssize_t custom_mode_store(struct device *dev, struct device_attribute *attr,
@@ -4641,6 +4642,35 @@ static struct uniwill_device_descriptor mechrevo_jiaolong_series_x6xr55xk __init
 	.kbd_led_max_brightness = 4,
 };
 
+/* MR fork: 机械革命 旷世/极光 B2 (KUANGSHI-JIGUANG Series-X6xx55xW-B2,
+ * project 0x1A, BIOS N.1.25MRO33, issue #1).  Keep this descriptor separate
+ * from JIAOLONG, as upstream handles each model separately.  The feature set
+ * is limited to functions reported working on this board by the open-uniwill-cc
+ * project:
+ *   - HWMON sensors/fans, platform profile, cTGP, FanBoost;
+ *   - Fn/super-key lock, AC auto boot, USB powershare;
+ *   - one-zone RGB keyboard backlight (5 levels);
+ *   - BATTERY_CHARGE_MODES is enabled for testing (the board's charge limit
+ *     and protection modes are mutually exclusive).
+ * Battery charge limit, silent turbo, read-only power input telemetry and
+ * USB-C power priority stay disabled until verified.  UFME (0x751 bit7) is
+ * also not forced here yet; open-uniwill-cc reports that some custom fan
+ * curves need it, so it remains under test.
+ */
+static struct uniwill_device_descriptor mechrevo_kuangshi_jiguang_series_x6xx55xw_b2 __initdata = {
+	.features = UNIWILL_FEATURE_CPU_TEMP | UNIWILL_FEATURE_GPU_TEMP |
+		    UNIWILL_FEATURE_PRIMARY_FAN | UNIWILL_FEATURE_SECONDARY_FAN |
+		    UNIWILL_FEATURE_NVIDIA_CTGP_CONTROL |
+		    UNIWILL_FEATURE_AC_AUTO_BOOT | UNIWILL_FEATURE_USB_POWERSHARE |
+		    UNIWILL_FEATURE_PLATFORM_PROFILE |
+		    UNIWILL_FEATURE_FN_LOCK | UNIWILL_FEATURE_SUPER_KEY |
+		    UNIWILL_FEATURE_FAN_BOOST |
+		    UNIWILL_FEATURE_KEYBOARD_BACKLIGHT |
+		    UNIWILL_FEATURE_BATTERY_CHARGE_MODES,
+	.kbd_led_single_color = false,
+	.kbd_led_max_brightness = 4,
+};
+
 static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 	{
 		.ident = "AiStone X4SP4NAL",
@@ -5144,6 +5174,16 @@ static const struct dmi_system_id uniwill_dmi_table[] __initconst = {
 			DMI_EXACT_MATCH(DMI_BOARD_NAME, "JIAOLONG Series-X6xR55xK"),
 		},
 		.driver_data = &mechrevo_jiaolong_series_x6xr55xk,
+	},
+	/* MR fork: 机械革命 旷世/极光 B2 (issue #1, BIOS N.1.25MRO33). */
+	{
+		.ident = "MECHREVO KUANGSHI-JIGUANG Series-X6xx55xW-B2",
+		.matches = {
+			DMI_MATCH(DMI_SYS_VENDOR, "MECHREVO"),
+			DMI_EXACT_MATCH(DMI_BOARD_NAME,
+					"KUANGSHI-JIGUANG Series-X6xx55xW-B2"),
+		},
+		.driver_data = &mechrevo_kuangshi_jiguang_series_x6xx55xw_b2,
 	},
 	{ }
 };
