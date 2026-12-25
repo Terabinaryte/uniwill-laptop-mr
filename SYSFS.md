@@ -38,29 +38,34 @@ full activation chain (measured 2026-08, both Windows A/B and Linux):
 
 ```
 cat custom_mode          # 0/1, 1 = custom mode active (0x726 bit7)
-echo 1 > custom_mode     # enter: full chain + safe defaults
+echo 1 > custom_mode     # enter: full chain + cached settings
 echo 0 > custom_mode     # leave: clear all five bits, 0x706=0x40
 ```
 
-`echo 1` applies the built-in **safe defaults** until the userspace
-daemon writes its own values:
+`echo 1` applies the cached custom-mode settings. If no values have been
+written yet, the power-limit and fan-table caches are initialized from the
+built-in **safe defaults** on that first entry:
 
 - power limits `75 85 85` W (PL1/PL2/PL4 -> EC 0x783/0x784/0x785) and,
   because PL1 >= 75 W, the VRM current limits `65/120` (0x753/0x754) —
-  only if `power_limits` has not been written yet;
+  only when `power_limits` has not been written yet;
 - a mild default fan curve (CPU starts at 50 °C, full speed at 95 °C;
-  GPU a few degrees lower) — only if `fan_tables` has not been written
-  yet.
+  GPU a few degrees lower) — only when `fan_tables` has not been written yet.
 
-Once the daemon writes `power_limits` / `fan_tables`, those values take
-over and are kept across further `custom_mode` toggles (tracked with
-`data->pl_written` / `data->tables_written`, reset on module load).
+After that the caches hold either those defaults or the values written by the
+daemon, and are reused on later `custom_mode` toggles. `data->pl_valid` /
+`data->tables_valid` record that the corresponding cache has been written to
+the EC; they are only reset on module unload.
 
-The EC zeroes PL1/PL2/PL4 (0x783-0x785) when custom mode is left, so the
-driver caches the last user-written `power_limits` triplet and restores it
-when custom mode is entered again. This is what lets a hotkey re-entry use
-the same values without a daemon round-trip. The fan tables, TCC and fan
-sensitivity are not cleared by the EC and remain in place.
+The four custom-mode nodes below return the cached values rather than reading
+the EC. This is deliberate: the EC zeroes PL1/PL2/PL4 (0x783-0x785) when custom
+mode is left, so the power-limit cache is restored on every re-entry. TCC and
+fan-sensitivity caches are seeded from 0x786/0x787 at probe time and written
+again on each custom-mode entry. The fan table is written on the first custom
+entry (or whenever userspace writes it); the EC keeps the table across
+custom-mode exits, so later entries do not rewrite it. The values only take
+effect while custom mode is active, so a non-zero readback in standard mode is
+not misleading.
 
 `platform_profile` also supports `custom` (same chain), but the legacy
 `/sys/firmware/acpi/platform_profile` interface rejects the string with
@@ -99,6 +104,10 @@ fan_sensitivity fan curve step interval ms (100..12700, step 100)
 fan_tables      96 decimals: 48 CPU + 48 GPU, each (up down duty)*16
                 -> EC 0xF00-0xF5F (duty is raw, 0..200 = %*2)
 ```
+
+All four nodes return the driver's cached values. `fan_tables` reads back the
+cached raw 0xF00-0xF5F register image (UpT/DownT/Duty blocks); the store path
+accepts the interleaved `(up down duty)*16` format documented below.
 
 `fan_tables` write sequence (same as OEM `SetFanTable`):
 

@@ -511,14 +511,19 @@ struct uniwill_data {
 	struct input_dev *input_device;
 	struct device *profile_dev;	/* platform profile class device (MR fork) */
 	struct notifier_block nb;
-	/* MR fork: have the userspace daemon written power limits / fan tables
-	 * since the last probe? Until it does, entering custom mode applies the
-	 * built-in safe defaults (PL 75/85/85 W + a mild default fan curve).
-	 * The EC clears PL1/2/4 when custom mode is left, so keep the last
-	 * user-written values and restore them on the next custom-mode entry. */
-	bool pl_written;
-	bool tables_written;
+	/* MR fork: cached custom-mode values. The sysfs attributes below return
+	 * these caches instead of reading the EC: the EC clears PL1/2/4 when
+	 * custom mode is left, and the values are only applied while custom
+	 * mode is active. pl_valid/tables_valid are set once the cache contains
+	 * values that were actually written to the EC.
+	 */
+	bool pl_valid;
+	bool tables_valid;
 	u8 pl1, pl2, pl4;
+	u8 tcc_offset;		/* raw 0x786 value, bit7 = enable */
+	u8 fan_sensitivity;	/* raw 0x787 value, bit7 = enable */
+	u8 fan_tables[96];	/* cached raw 0xF00-0xF5F register image */
+	struct mutex custom_lock; /* Protects cached custom-mode values */
 	struct mutex usb_c_power_priority_lock; /* Protects dependent bit write and state safe */
 	enum usb_c_power_priority_options last_usb_c_power_priority_option;
 };
@@ -1328,19 +1333,22 @@ static int uniwill_profile_get(struct device *dev, enum platform_profile_option 
 /* MR fork: enter custom mode = master switch (0x706=0x41) + EC flag
  * (0x726 bit7) + light (0x727 bit6) + independent fan control (0x7C5 bit7)
  * + fan-table control (0x7C6 bit2) (measured 2026-08, REPORT 4.6.1;
- * SetCustomModetoEC/SetEcFanControlRespective IL). Then apply the built-in
- * safe defaults until the userspace daemon overwrites them.
+ * SetCustomModetoEC/SetEcFanControlRespective IL). Then apply the cached
+ * custom-mode settings (the built-in safe defaults until the userspace daemon
+ * writes its own values).
  *
  * Order matters for the mode LED: the 0x751 mode byte must be set to the
  * custom base value (0x00, same as balanced) *before* the custom light bit
  * (0x727 bit6) is raised, otherwise the LED briefly shows the previous
  * mode's color (REPORT 4.6.1: custom mode keeps 0x751 at its base 0x00;
  * Windows ApplyEcFanTable.cs writes 0x751 first, then the flags). */
-static int uniwill_custom_apply_defaults(struct uniwill_data *data);
+static int uniwill_custom_apply_settings(struct uniwill_data *data);
 static int uniwill_custom_enter(struct uniwill_data *data)
 {
 	unsigned int cur;
 	int ret;
+
+	guard(mutex)(&data->custom_lock);
 
 	/* Custom base value: 0x00, preserving the independent FanBoost bit
 	 * (0x40) — same as the OEM service (REPORT 4.6.1, ApplyEcFanTable.cs). */
@@ -1367,7 +1375,7 @@ static int uniwill_custom_enter(struct uniwill_data *data)
 	if (ret < 0)
 		return ret;
 
-	return uniwill_custom_apply_defaults(data);
+	return uniwill_custom_apply_settings(data);
 }
 
 /* MR fork: leave custom mode = clear the flag, the light, the independent
@@ -1375,6 +1383,8 @@ static int uniwill_custom_enter(struct uniwill_data *data)
 static int uniwill_custom_leave(struct uniwill_data *data)
 {
 	int ret;
+
+	guard(mutex)(&data->custom_lock);
 
 	ret = regmap_clear_bits(data->regmap, EC_ADDR_OEM_9, EC_CUSTOM_MODE_ENABLE);
 	if (ret < 0)
@@ -1609,24 +1619,16 @@ static ssize_t fan_boost_store(struct device *dev, struct device_attribute *attr
 static DEVICE_ATTR_RW(fan_boost);
 
 /* MR fork: power-limit primitives (measured 2026-08, REPORT 4.6.1).
- * 0x783/0x784/0x785 hold SPL/SPPT/FPPT in watts, no conversion. */
+ * 0x783/0x784/0x785 hold SPL/SPPT/FPPT in watts, no conversion. The sysfs
+ * show path returns the cached triplet.
+ */
 static ssize_t power_limits_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
-	unsigned int spl, sppt, fppt;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_PL1_SETTING, &spl);
-	if (ret < 0)
-		return ret;
-	ret = regmap_read(data->regmap, EC_ADDR_PL2_SETTING, &sppt);
-	if (ret < 0)
-		return ret;
-	ret = regmap_read(data->regmap, EC_ADDR_PL4_SETTING, &fppt);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
 
-	return sysfs_emit(buf, "%u %u %u\n", spl, sppt, fppt);
+	return sysfs_emit(buf, "%u %u %u\n", data->pl1, data->pl2, data->pl4);
 }
 
 /* Write and cache a user-requested SPL/SPPT/FPPT triplet. The EC zeroes
@@ -1675,13 +1677,16 @@ static ssize_t power_limits_store(struct device *dev, struct device_attribute *a
 	if (spl > U8_MAX || sppt > U8_MAX || fppt > U8_MAX)
 		return -ERANGE;
 
+	guard(mutex)(&data->custom_lock);
+
 	ret = uniwill_write_power_limits(data, spl, sppt, fppt);
 	if (ret < 0)
 		return ret;
+
 	data->pl1 = spl;
 	data->pl2 = sppt;
 	data->pl4 = fppt;
-	data->pl_written = true;
+	data->pl_valid = true;
 
 	return count;
 }
@@ -1689,16 +1694,16 @@ static DEVICE_ATTR_RW(power_limits);
 
 /* MR fork: TCC target temperature (0x786) in degrees Celsius, bit7 = enable
  * (measured 2026-08: TJ Max 94 -> 0xDE = 94|0x80; "offset" is a misnomer).
- * Writing 0 disables the TCC limit. */
+ * Writing 0 disables the TCC limit. The show path uses the cached value.
+ */
 static ssize_t tcc_offset_show(struct device *dev, struct device_attribute *attr, char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_FAN_DEFAULT, &value);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
+
+	value = data->tcc_offset;
 
 	if (!(value & 0x80))
 		return sysfs_emit(buf, "off\n");
@@ -1719,28 +1724,32 @@ static ssize_t tcc_offset_store(struct device *dev, struct device_attribute *att
 	if (target > 0x7F)
 		return -ERANGE;
 
+	guard(mutex)(&data->custom_lock);
+
 	/* Must return count, not the regmap result (0) — kernfs treats a short
 	 * write as "failed to write whole buffer" and echo/tee hang. */
 	ret = regmap_write(data->regmap, EC_ADDR_FAN_DEFAULT, target ? (target | 0x80) : 0);
 	if (ret < 0)
 		return ret;
+	data->tcc_offset = target ? (target | 0x80) : 0;
 	return count;
 }
 static DEVICE_ATTR_RW(tcc_offset);
 
 /* MR fork: fan switching speed / sensitivity (0x787). Each unit is 100 ms of
  * settling between steps of the fan duty curve; bit7 enables the smoothing.
- * Writing 0 disables it (OEM safe state). Mirrors the TCC register layout. */
+ * Writing 0 disables it (OEM safe state). Mirrors the TCC register layout;
+ * the show path uses the cached value.
+ */
 static ssize_t fan_sensitivity_show(struct device *dev, struct device_attribute *attr,
 				    char *buf)
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int value;
-	int ret;
 
-	ret = regmap_read(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, &value);
-	if (ret < 0)
-		return ret;
+	guard(mutex)(&data->custom_lock);
+
+	value = data->fan_sensitivity;
 
 	if (!(value & FAN_SWITCH_SPEED_ENABLE))
 		return sysfs_emit(buf, "off\n");
@@ -1755,24 +1764,26 @@ static ssize_t fan_sensitivity_store(struct device *dev, struct device_attribute
 {
 	struct uniwill_data *data = dev_get_drvdata(dev);
 	unsigned int ms;
+	u8 regval;
 	int ret;
 
 	ret = kstrtouint(buf, 10, &ms);
 	if (ret < 0)
 		return ret;
 	if (ms == 0) {
-		ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, 0);
-		if (ret < 0)
-			return ret;
-		return count;
+		regval = 0;
+	} else {
+		if (ms % 100 || ms / 100 > FAN_SWITCH_SPEED_MASK)
+			return -EINVAL;
+		regval = (u8)(ms / 100) | FAN_SWITCH_SPEED_ENABLE;
 	}
-	if (ms % 100 || ms / 100 > FAN_SWITCH_SPEED_MASK)
-		return -EINVAL;
 
-	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED,
-			   (u8)(ms / 100) | FAN_SWITCH_SPEED_ENABLE);
+	guard(mutex)(&data->custom_lock);
+
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, regval);
 	if (ret < 0)
 		return ret;
+	data->fan_sensitivity = regval;
 	return count;
 }
 static DEVICE_ATTR_RW(fan_sensitivity);
@@ -1787,7 +1798,8 @@ static DEVICE_ATTR_RW(fan_sensitivity);
  * 48 = CPU points repeated as up/down/duty*16, the last 48 = GPU points.
  * 0x7C6 bit2 (table control) is cleared first, then the whole 0xF00-0xF5F
  * region is zeroed, then the tables are written and the control bit is set
- * again. */
+ * again. The show path returns the cached raw 0xF00-0xF5F image.
+ */
 static int uniwill_parse_u8_list(const char *buf, u8 *out, size_t expect)
 {
 	size_t n = 0;
@@ -1837,44 +1849,42 @@ static int uniwill_write_fan_table(struct uniwill_data *data, const u8 *tbl, boo
 	return 0;
 }
 
-static ssize_t fan_tables_show(struct device *dev, struct device_attribute *attr, char *buf)
+/* Convert the 48-value (up, down, duty) list for one fan into the 48-byte
+ * register window layout used by the EC. This mirrors uniwill_write_fan_table()
+ * so the cache holds exactly the image the driver writes.
+ */
+static void uniwill_pack_fan_table(const u8 *tbl, u8 *regs)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	char *p = buf;
-	char *end = buf + PAGE_SIZE;
-	unsigned int value;
-	int ret, i;
+	int i;
 
-	for (i = 0; i < 0x60; i++) {
-		ret = regmap_read(data->regmap, EC_ADDR_CPU_TEMP_END_TABLE + i, &value);
-		if (ret < 0)
-			return ret;
-		if (p >= end - 8)
-			return -E2BIG;
-		p += scnprintf(p, end - p, "%u ", value);
-	}
-
-	return p - buf;
+	memset(regs, 0, 48);
+	for (i = 0; i < 15; i++)
+		regs[i] = tbl[(i + 1) * 3];
+	regs[15] = 0xFF;
+	for (i = 0; i < 15; i++)
+		regs[16 + 1 + i] = tbl[i * 3 + 1];
+	for (i = 0; i < 16; i++)
+		regs[32 + i] = tbl[i * 3 + 2];
 }
 
-static ssize_t fan_tables_store(struct device *dev, struct device_attribute *attr,
-				const char *buf, size_t count)
+static void uniwill_pack_fan_tables(const u8 *tbl, u8 *regs)
 {
-	struct uniwill_data *data = dev_get_drvdata(dev);
-	u8 values[96];
+	uniwill_pack_fan_table(tbl, regs);
+	uniwill_pack_fan_table(tbl + 48, regs + 48);
+}
+
+/* Full write sequence (same as the OEM SetFanTable, REPORT 4.6.1):
+ * 1. enable independent CPU/GPU fan control (0x7C5 bit7) — without it
+ *    the EC ignores the tables entirely;
+ * 2. disable table control (0x7C6 bit2);
+ * 3. zero the whole 0xF00-0xF5F region;
+ * 4. write both tables;
+ * 5. re-enable table control.
+ */
+static int uniwill_write_fan_tables(struct uniwill_data *data, const u8 *tbl)
+{
 	int ret, i;
 
-	ret = uniwill_parse_u8_list(buf, values, ARRAY_SIZE(values));
-	if (ret < 0)
-		return ret;
-
-	/* Full write sequence (same as the OEM SetFanTable, REPORT 4.6.1):
-	 * 1. enable independent CPU/GPU fan control (0x7C5 bit7) — without it
-	 *    the EC ignores the tables entirely;
-	 * 2. disable table control (0x7C6 bit2);
-	 * 3. zero the whole 0xF00-0xF5F region;
-	 * 4. write both tables;
-	 * 5. re-enable table control. */
 	ret = regmap_set_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, SPLIT_TABLES);
 	if (ret < 0)
 		return ret;
@@ -1889,27 +1899,62 @@ static ssize_t fan_tables_store(struct device *dev, struct device_attribute *att
 			return ret;
 	}
 
-	ret = uniwill_write_fan_table(data, values, true);
+	ret = uniwill_write_fan_table(data, tbl, true);
 	if (ret < 0)
 		return ret;
-	ret = uniwill_write_fan_table(data, values + 48, false);
-	if (ret < 0)
-		return ret;
-
-	ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
+	ret = uniwill_write_fan_table(data, tbl + 48, false);
 	if (ret < 0)
 		return ret;
 
-	data->tables_written = true;
+	return regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
+}
+
+static ssize_t fan_tables_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	char *p = buf;
+	char *end = buf + PAGE_SIZE;
+	int i;
+
+	guard(mutex)(&data->custom_lock);
+
+	for (i = 0; i < 0x60; i++) {
+		if (p >= end - 8)
+			return -E2BIG;
+		p += scnprintf(p, end - p, "%u ", data->fan_tables[i]);
+	}
+
+	return p - buf;
+}
+
+static ssize_t fan_tables_store(struct device *dev, struct device_attribute *attr,
+				const char *buf, size_t count)
+{
+	struct uniwill_data *data = dev_get_drvdata(dev);
+	u8 values[96];
+	int ret;
+
+	ret = uniwill_parse_u8_list(buf, values, ARRAY_SIZE(values));
+	if (ret < 0)
+		return ret;
+
+	guard(mutex)(&data->custom_lock);
+
+	ret = uniwill_write_fan_tables(data, values);
+	if (ret < 0)
+		return ret;
+
+	uniwill_pack_fan_tables(values, data->fan_tables);
+	data->tables_valid = true;
 
 	return count;
 }
 static DEVICE_ATTR_RW(fan_tables);
 
 /* MR fork: built-in safe defaults for custom mode, applied when the
- * userspace daemon has not written its own values yet (data->pl_written /
- * data->tables_written). Interleaved (up, down, duty) x 16 per fan, CPU
- * then GPU, same format as fan_tables_store (REPORT 4.6.1).
+ * userspace daemon has not written its own values yet. Interleaved (up, down,
+ * duty) x 16 per fan, CPU then GPU, same format as fan_tables_store
+ * (REPORT 4.6.1).
  *
  * Default curve: fan starts ramping at ~50 C and reaches 100 % at ~75 C;
  * GPU tracks a few degrees lower. Duty is the raw register value (0-200,
@@ -1951,49 +1996,76 @@ static const u8 uniwill_default_fan_tables[96] = {
 	0xFF, 0xFF, 200, /* ID15 */
 };
 
-/* Apply custom-mode values: restore the last user-written power limits if
- * present, otherwise the built-in safe defaults (75/85/85 W + VRM limits),
- * and write the default fan tables if userspace has not provided any yet. */
-static int uniwill_custom_apply_defaults(struct uniwill_data *data)
+/* The EC keeps TCC and fan-sensitivity settings across custom-mode exits, so
+ * their caches are seeded from the registers at probe time. Power limits and
+ * fan tables start out unset and are filled from the built-in defaults on
+ * the first custom-mode entry, or by userspace writes.
+ */
+static int uniwill_custom_cache_init(struct uniwill_data *data)
 {
+	unsigned int value;
 	int ret;
 
-	if (!data->pl_written) {
-		ret = uniwill_write_power_limits(data, 75, 85, 85);
-		if (ret < 0)
-			return ret;
-	} else {
-		/* The EC cleared these when custom mode was left; restore the
-		 * last user values before the EC starts using the custom PLs. */
-		ret = uniwill_write_power_limits(data, data->pl1, data->pl2, data->pl4);
-		if (ret < 0)
-			return ret;
+	if (!uniwill_device_supports(data, UNIWILL_FEATURE_PLATFORM_PROFILE))
+		return 0;
+
+	guard(mutex)(&data->custom_lock);
+
+	ret = regmap_read(data->regmap, EC_ADDR_FAN_DEFAULT, &value);
+	if (ret < 0)
+		return ret;
+	data->tcc_offset = value;
+
+	ret = regmap_read(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, &value);
+	if (ret < 0)
+		return ret;
+	data->fan_sensitivity = value;
+
+	return 0;
+}
+
+/* Apply the cached custom-mode settings. The EC clears PL1/2/4 when custom
+ * mode is left, so they are always written here; TCC and fan sensitivity are
+ * written as well so the cache stays authoritative. The fan table only needs
+ * to be written once, or after userspace changed it, because the EC keeps it
+ * across custom-mode exits.
+ */
+static int uniwill_custom_apply_settings(struct uniwill_data *data)
+{
+	u8 pl1 = data->pl1;
+	u8 pl2 = data->pl2;
+	u8 pl4 = data->pl4;
+	int ret;
+
+	if (!data->pl_valid) {
+		pl1 = 75;
+		pl2 = 85;
+		pl4 = 85;
 	}
 
-	if (!data->tables_written) {
-		/* Same write sequence as fan_tables_store: independent fan
-		 * control -> clear table control -> zero region -> write both
-		 * tables -> set table control. */
-		ret = regmap_set_bits(data->regmap, EC_ADDR_UNIVERSAL_FAN_CTRL, SPLIT_TABLES);
+	ret = uniwill_write_power_limits(data, pl1, pl2, pl4);
+	if (ret < 0)
+		return ret;
+	if (!data->pl_valid) {
+		data->pl1 = pl1;
+		data->pl2 = pl2;
+		data->pl4 = pl4;
+		data->pl_valid = true;
+	}
+
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_DEFAULT, data->tcc_offset);
+	if (ret < 0)
+		return ret;
+	ret = regmap_write(data->regmap, EC_ADDR_FAN_SWITCH_SPEED, data->fan_sensitivity);
+	if (ret < 0)
+		return ret;
+
+	if (!data->tables_valid) {
+		ret = uniwill_write_fan_tables(data, uniwill_default_fan_tables);
 		if (ret < 0)
 			return ret;
-		ret = regmap_clear_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
-		if (ret < 0)
-			return ret;
-		for (int i = 0; i < 0x60; i++) {
-			ret = regmap_write(data->regmap, EC_ADDR_CPU_TEMP_END_TABLE + i, 0);
-			if (ret < 0)
-				return ret;
-		}
-		ret = uniwill_write_fan_table(data, uniwill_default_fan_tables, true);
-		if (ret < 0)
-			return ret;
-		ret = uniwill_write_fan_table(data, uniwill_default_fan_tables + 48, false);
-		if (ret < 0)
-			return ret;
-		ret = regmap_set_bits(data->regmap, EC_ADDR_AP_OEM_6, ENABLE_UNIVERSAL_FAN_CTRL);
-		if (ret < 0)
-			return ret;
+		uniwill_pack_fan_tables(uniwill_default_fan_tables, data->fan_tables);
+		data->tables_valid = true;
 	}
 
 	return 0;
@@ -2001,8 +2073,9 @@ static int uniwill_custom_apply_defaults(struct uniwill_data *data)
 
 /* MR fork: custom-mode switch, on the same shelf as the super-key toggle.
  * echo 1 > custom_mode enters the full custom chain (master switch, flags,
- * independent fan control, table control) and applies the built-in defaults
- * until the userspace daemon writes its own power limits / fan tables.
+ * independent fan control, table control) and applies the cached custom-mode
+ * settings, using the built-in defaults until userspace writes its own power
+ * limits / fan tables.
  * echo 0 > custom_mode leaves custom mode and restores the normal fan
  * behavior (REPORT 4.6.1). */
 static ssize_t custom_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
@@ -3797,6 +3870,10 @@ static int uniwill_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return ret;
 
+	ret = devm_mutex_init(&pdev->dev, &data->custom_lock);
+	if (ret < 0)
+		return ret;
+
 	ret = uniwill_ec_init(data);
 	if (ret < 0)
 		return ret;
@@ -3816,6 +3893,10 @@ static int uniwill_probe(struct platform_device *pdev)
 		if (ret < 0)
 			return ret;
 	}
+
+	ret = uniwill_custom_cache_init(data);
+	if (ret < 0)
+		return ret;
 
 	uniwill_profile_init(data);
 
